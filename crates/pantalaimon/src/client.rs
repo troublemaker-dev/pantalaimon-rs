@@ -193,7 +193,9 @@ impl PanClient {
         let crypto_store = matrix_sdk_sqlite::SqliteCryptoStore::open(&crypto_db, None)
             .await
             .with_context(|| format!("Cannot open crypto store at {}", crypto_db.display()))?;
-        let olm = OlmMachine::with_store(&ruma_uid, ruma_did.as_ref(), crypto_store, None)
+        let olm = matrix_sdk_crypto::OlmMachineBuilder::new(&ruma_uid, ruma_did.as_ref())
+            .with_crypto_store(crypto_store)
+            .build()
             .await
             .context("Cannot initialise OlmMachine")?;
 
