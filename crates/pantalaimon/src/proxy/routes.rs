@@ -130,6 +130,18 @@ pub async fn login(
                     warn!("Failed to save server user to DB: {e}");
                 }
 
+                // Same device as the served client (e.g. re-login after a
+                // soft logout keeps the device_id): keep that client and
+                // switch its token. A second PanClient would open a second
+                // OlmMachine on the same crypto store while the first is
+                // still running, and the two would diverge.
+                let existing = daemon.pan_clients.get(&lr.user_id).map(|c| c.clone());
+                if let Some(existing) = existing.filter(|c| c.device_id == lr.device_id) {
+                    info!(user_id = %lr.user_id, device_id = %lr.device_id, "Re-login of served device; keeping its client");
+                    daemon.relogin_client(&existing, &lr.access_token);
+                    return build_response(status, resp_headers, resp_bytes);
+                }
+
                 match PanClient::new(
                     lr.user_id,
                     lr.device_id,

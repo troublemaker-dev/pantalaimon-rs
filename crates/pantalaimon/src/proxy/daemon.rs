@@ -201,6 +201,15 @@ impl ProxyDaemon {
         self.pan_clients.insert(user_id, client);
     }
 
+    /// Switch `client` to `token` after a fresh login for the same device:
+    /// the login makes it the only token for the user. Call with the user's
+    /// lock held.
+    pub fn relogin_client(&self, client: &Arc<PanClient>, token: &str) {
+        client.set_access_token(token);
+        self.bind_token(&client.user_id, token);
+        self.refused.retain(|_, (_, u)| *u != client.user_id);
+    }
+
     /// Make `token` the only token that resolves to `user_id`.
     fn bind_token(&self, user_id: &str, token: &str) {
         self.token_to_user.retain(|_, u| u != user_id);

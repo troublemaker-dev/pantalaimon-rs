@@ -220,7 +220,12 @@ async fn run() -> Result<()> {
             let user = cmd.pan_user().to_owned();
             let mut found = false;
             for daemon in daemons_for_router.iter() {
-                if let Some(client) = daemon.pan_clients.get(&user) {
+                // Clone the Arc out: holding the DashMap guard across the
+                // await would block every insert/remove on that shard
+                // (login, logout, client replacement) until the command
+                // finishes, and deadlock on a single worker thread.
+                let client = daemon.pan_clients.get(&user).map(|c| c.clone());
+                if let Some(client) = client {
                     client.handle_ui_command(cmd.clone()).await;
                     found = true;
                     break;

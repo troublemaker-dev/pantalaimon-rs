@@ -1526,6 +1526,38 @@ async fn test_restore_selection_keeps_ambiguous_legacy_devices() {
     assert_eq!(saved_token(&daemon, "DEVICE1").await.as_deref(), Some("t1"));
 }
 
+/// Re-login with the served device's own device_id (spec behaviour after a
+/// soft logout) keeps the existing client and switches its token, instead
+/// of opening a second OlmMachine on the same crypto store.
+#[tokio::test]
+async fn test_same_device_relogin_keeps_client() {
+    let mock = MockServer::start().await;
+    mount_crypto_noise(&mock).await;
+    let (daemon, router, _dir) = make_daemon(&mock).await;
+    let router = do_login(router, &mock).await;
+    let before = daemon.pan_clients.get("@alice:localhost").unwrap().clone();
+
+    mock.reset().await;
+    mount_crypto_noise(&mock).await;
+    Mock::given(method("POST"))
+        .and(path("/_matrix/client/v3/login"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "user_id": "@alice:localhost",
+            "device_id": "DEVICE1",
+            "access_token": "syt_relogin",
+        })))
+        .mount(&mock)
+        .await;
+    let resp = router.oneshot(post("/_matrix/client/v3/login", "")).await.unwrap();
+    assert_eq!(resp.status(), 200);
+
+    let after = daemon.pan_clients.get("@alice:localhost").unwrap().clone();
+    assert!(Arc::ptr_eq(&before, &after), "client was replaced");
+    assert_eq!(after.access_token(), "syt_relogin");
+    assert_eq!(saved_token(&daemon, "DEVICE1").await.as_deref(), Some("syt_relogin"));
+    assert_eq!(daemon.mapped_token_count("@alice:localhost"), 1);
+}
+
 /// Logging in through pantalaimon as a new device drops the previous
 /// device's saved token, so a restart restores the new one.
 #[tokio::test]
