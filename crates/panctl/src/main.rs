@@ -315,8 +315,8 @@ async fn run(cmd: Cmd, conn: &Connection) -> Result<()> {
         .context("Cannot connect to org.freedesktop.DBus")?;
     let rule = zbus::MatchRule::builder()
         .msg_type(zbus::message::Type::Signal)
-        .sender("org.pantalaimon1")?
-        .build();
+        .sender("org.pantalaimon1")
+        .build()?;
     fdo.add_match_rule(rule)
         .await
         .context("Failed to register signal match rule")?;

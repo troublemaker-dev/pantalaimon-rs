@@ -68,25 +68,25 @@ async fn run_ui(
     let ctrl = ControlIface { state: state.clone() };
     let devs = DevicesIface { state };
 
-    let conn = zbus::connection::Builder::session()?
-        .name("org.pantalaimon1")?
-        .serve_at("/org/pantalaimon1", ctrl)?
-        .serve_at("/org/pantalaimon1", devs)?
+    let conn = zbus::connection::Builder::session()
+        .name("org.pantalaimon1")
+        .serve_at("/org/pantalaimon1", ctrl)
+        .serve_at("/org/pantalaimon1", devs)
         .build()
         .await?;
 
     let obj = conn.object_server();
     let ctrl_ref = obj.interface::<_, ControlIface>("/org/pantalaimon1").await?;
     let devs_ref = obj.interface::<_, DevicesIface>("/org/pantalaimon1").await?;
-    // Clone the signal contexts once so the background loop can emit without
-    // re-borrowing the InterfaceRef on each iteration.
-    let ctrl_ctx = ctrl_ref.signal_context().clone();
-    let devs_ctx = devs_ref.signal_context().clone();
+    // Signals are associated functions on the interface types, so the loop
+    // only needs the emitters; it never locks the interface objects.
+    let ctrl_emitter = ctrl_ref.signal_emitter().clone();
+    let devs_emitter = devs_ref.signal_emitter().clone();
 
     tracing::info!("D-Bus interface published at org.pantalaimon1 /org/pantalaimon1");
 
     while let Some(ev) = ui_rx.recv().await {
-        emit_signal(&ctrl_ref, &devs_ref, &ctrl_ctx, &devs_ctx, ev).await;
+        emit_signal(&ctrl_emitter, &devs_emitter, ev).await;
     }
 
     Ok(())
@@ -94,60 +94,37 @@ async fn run_ui(
 
 #[cfg(feature = "ui")]
 async fn emit_signal(
-    ctrl_ref: &zbus::InterfaceRef<ControlIface>,
-    devs_ref: &zbus::InterfaceRef<DevicesIface>,
-    ctrl_ctx: &zbus::SignalContext<'_>,
-    devs_ctx: &zbus::SignalContext<'_>,
+    ctrl_emitter: &zbus::object_server::SignalEmitter<'_>,
+    devs_emitter: &zbus::object_server::SignalEmitter<'_>,
     ev: DaemonToUi,
 ) {
     let r: zbus::Result<()> = match ev {
         DaemonToUi::UnverifiedDevices { pan_user, room_id, room_display_name } => {
-            ctrl_ref
-                .get()
-                .await
-                .unverified_devices(ctrl_ctx, &pan_user, &room_id, &room_display_name)
+            ControlIface::unverified_devices(ctrl_emitter, &pan_user, &room_id, &room_display_name)
                 .await
         }
         DaemonToUi::SasInvite { pan_user, user_id, device_id, transaction_id } => {
-            ctrl_ref
-                .get()
-                .await
-                .sas_invite(ctrl_ctx, &pan_user, &user_id, &device_id, &transaction_id)
+            ControlIface::sas_invite(ctrl_emitter, &pan_user, &user_id, &device_id, &transaction_id)
                 .await
         }
         DaemonToUi::SasShow { pan_user, user_id, device_id, transaction_id, emoji } => {
-            ctrl_ref
-                .get()
-                .await
-                .sas_show(ctrl_ctx, &pan_user, &user_id, &device_id, &transaction_id, emoji)
+            ControlIface::sas_show(ctrl_emitter, &pan_user, &user_id, &device_id, &transaction_id, emoji)
                 .await
         }
         DaemonToUi::SasDone { pan_user, user_id, device_id, transaction_id } => {
-            ctrl_ref
-                .get()
-                .await
-                .sas_done(ctrl_ctx, &pan_user, &user_id, &device_id, &transaction_id)
+            ControlIface::sas_done(ctrl_emitter, &pan_user, &user_id, &device_id, &transaction_id)
                 .await
         }
         DaemonToUi::Response { message_id, pan_user, code, message } => {
-            ctrl_ref
-                .get()
-                .await
-                .response(ctrl_ctx, &message_id, &pan_user, &code, &message)
+            ControlIface::response(ctrl_emitter, &message_id, &pan_user, &code, &message)
                 .await
         }
         DaemonToUi::UpdateUser { server, user_id, device_id } => {
-            ctrl_ref
-                .get()
-                .await
-                .update_user(ctrl_ctx, &server, &user_id, &device_id)
+            ControlIface::update_user(ctrl_emitter, &server, &user_id, &device_id)
                 .await
         }
         DaemonToUi::UpdateDevices { pan_user, devices } => {
-            devs_ref
-                .get()
-                .await
-                .update_devices(devs_ctx, &pan_user, &devices.to_string())
+            DevicesIface::update_devices(devs_emitter, &pan_user, &devices.to_string())
                 .await
         }
         DaemonToUi::KeyRequest { .. } => Ok(()),
@@ -406,8 +383,7 @@ impl ControlIface {
 
     #[zbus(signal)]
     async fn response(
-        &self,
-        ctxt: &zbus::SignalContext<'_>,
+        emitter: &zbus::object_server::SignalEmitter<'_>,
         message_id: &str,
         pan_user: &str,
         code: &str,
@@ -416,8 +392,7 @@ impl ControlIface {
 
     #[zbus(signal)]
     async fn unverified_devices(
-        &self,
-        ctxt: &zbus::SignalContext<'_>,
+        emitter: &zbus::object_server::SignalEmitter<'_>,
         pan_user: &str,
         room_id: &str,
         room_display_name: &str,
@@ -425,8 +400,7 @@ impl ControlIface {
 
     #[zbus(signal)]
     async fn sas_invite(
-        &self,
-        ctxt: &zbus::SignalContext<'_>,
+        emitter: &zbus::object_server::SignalEmitter<'_>,
         pan_user: &str,
         user_id: &str,
         device_id: &str,
@@ -435,8 +409,7 @@ impl ControlIface {
 
     #[zbus(signal)]
     async fn sas_show(
-        &self,
-        ctxt: &zbus::SignalContext<'_>,
+        emitter: &zbus::object_server::SignalEmitter<'_>,
         pan_user: &str,
         user_id: &str,
         device_id: &str,
@@ -446,8 +419,7 @@ impl ControlIface {
 
     #[zbus(signal)]
     async fn sas_done(
-        &self,
-        ctxt: &zbus::SignalContext<'_>,
+        emitter: &zbus::object_server::SignalEmitter<'_>,
         pan_user: &str,
         user_id: &str,
         device_id: &str,
@@ -456,8 +428,7 @@ impl ControlIface {
 
     #[zbus(signal)]
     async fn update_user(
-        &self,
-        ctxt: &zbus::SignalContext<'_>,
+        emitter: &zbus::object_server::SignalEmitter<'_>,
         server: &str,
         user_id: &str,
         device_id: &str,
@@ -565,8 +536,7 @@ impl DevicesIface {
 
     #[zbus(signal)]
     async fn update_devices(
-        &self,
-        ctxt: &zbus::SignalContext<'_>,
+        emitter: &zbus::object_server::SignalEmitter<'_>,
         pan_user: &str,
         devices_json: &str,
     ) -> zbus::Result<()>;
