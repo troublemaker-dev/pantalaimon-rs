@@ -6,17 +6,28 @@
 //!
 //! - `UseKeyring = True`: the token is in the OS keyring (Keychain on macOS,
 //!   Secret Service on Linux, Credential Manager on Windows) and the DB row
-//!   holds an empty string. If the keyring write fails, for example on a
-//!   headless Linux host with no Secret Service, the token is written to the
-//!   DB row instead so the session still survives a restart.
+//!   holds an empty string. If the keyring write fails or times out, for
+//!   example on a headless Linux host with no Secret Service or a locked
+//!   collection nobody unlocks, the token is written to the DB row instead
+//!   so the session still survives a restart.
 //! - `UseKeyring = False`: the token is in the DB row.
 //!
 //! [`resolve`] runs for each saved session at startup. It moves the token
 //! to wherever the current setting says it belongs: into the keyring for
 //! rows written before keyring support worked (or after a failed keyring
 //! write), and back into the DB when `UseKeyring` has been switched off.
+//!
+//! An empty `token` is specific to this version: older binaries read it as
+//! the token itself. Downgrading needs one start with `UseKeyring = False`
+//! first, which moves every token back into the DB (see README).
 
-use anyhow::{Context, Result};
+use std::{
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+
+use anyhow::{bail, Context, Result};
+use keyring_core::{CredentialStore, Entry};
 use tokio::task::spawn_blocking;
 use tracing::{info, warn};
 
@@ -24,11 +35,32 @@ use crate::store::PanStore;
 
 const SERVICE: &str = "pantalaimon";
 
+/// How long one keyring call may take. A locked Secret Service collection
+/// or a Keychain access prompt blocks until someone answers it, which on a
+/// headless host or under a service manager is never. After this the call
+/// is treated as failed and the pan.db fallback applies. The blocking
+/// thread itself cannot be cancelled and is left to finish on its own.
+const KEYRING_TIMEOUT: Duration = if cfg!(test) {
+    Duration::from_millis(200)
+} else {
+    Duration::from_secs(10)
+};
+
+/// Minimum time between attempts to open the platform store after one
+/// fails, so a keyring that starts after pantalaimon is picked up without a
+/// restart but a missing one is not probed on every request.
+const STORE_RETRY_INTERVAL: Duration = if cfg!(test) {
+    Duration::from_millis(50)
+} else {
+    Duration::from_secs(30)
+};
+
 /// A place to keep secrets outside pan.db. The real implementation is
 /// [`OsKeyring`]; tests substitute an in-memory one.
 ///
-/// Methods are blocking (the OS backends may do D-Bus or XPC round trips),
-/// so callers in this module run them on the blocking thread pool.
+/// Methods are blocking (the OS backends may do D-Bus or XPC round trips,
+/// or wait on an unlock prompt), so callers in this module run them on the
+/// blocking thread pool under [`KEYRING_TIMEOUT`].
 pub trait SecretStore: Send + Sync {
     fn set(&self, key: &str, secret: &str) -> Result<()>;
     /// `Ok(None)` when there is no entry for `key`.
@@ -37,42 +69,107 @@ pub trait SecretStore: Send + Sync {
     fn delete(&self, key: &str) -> Result<()>;
 }
 
-/// The platform credential store, via the `keyring` crate.
-pub struct OsKeyring;
+/// The platform credential store, via `keyring-core`.
+///
+/// The store is opened on first use. If that fails it is retried on a later
+/// call, at most every [`STORE_RETRY_INTERVAL`], instead of failing for the
+/// rest of the process as the `keyring` crate's built-in setup does.
+pub struct OsKeyring {
+    state: Mutex<StoreState>,
+    open: fn() -> keyring_core::Result<Arc<CredentialStore>>,
+}
 
-pub static OS_KEYRING: OsKeyring = OsKeyring;
+enum StoreState {
+    Unopened,
+    Open(Arc<CredentialStore>),
+    Failed { at: Instant, error: String },
+}
+
+pub static OS_KEYRING: OsKeyring = OsKeyring::new(open_platform_store);
 
 impl OsKeyring {
-    fn entry(key: &str) -> Result<keyring::Entry> {
-        keyring::Entry::new(SERVICE, key).map_err(|e| match (&e, keyring::Entry::store_status()) {
-            // NoDefaultStore only says initialisation failed; report why.
-            (keyring::Error::NoDefaultStore, Err(init)) => {
-                anyhow::anyhow!("OS keyring unavailable: {init}")
-            }
-            _ => e.into(),
-        })
+    const fn new(open: fn() -> keyring_core::Result<Arc<CredentialStore>>) -> Self {
+        Self { state: Mutex::new(StoreState::Unopened), open }
     }
+
+    fn store(&self) -> Result<Arc<CredentialStore>> {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        match &*state {
+            StoreState::Open(store) => return Ok(store.clone()),
+            StoreState::Failed { at, error } if at.elapsed() < STORE_RETRY_INTERVAL => {
+                bail!("OS keyring unavailable: {error}")
+            }
+            _ => {}
+        }
+        match (self.open)() {
+            Ok(store) => {
+                *state = StoreState::Open(store.clone());
+                Ok(store)
+            }
+            Err(e) => {
+                let error = e.to_string();
+                *state = StoreState::Failed { at: Instant::now(), error: error.clone() };
+                bail!("OS keyring unavailable: {error}")
+            }
+        }
+    }
+
+    fn entry(&self, key: &str) -> Result<Entry> {
+        Ok(Entry::new_in_store(&self.store()?, SERVICE, key)?)
+    }
+}
+
+/// The same per-platform choice keyring 4's `v1` feature makes. The store
+/// crates are target-specific dependencies in Cargo.toml.
+#[allow(unreachable_code)]
+fn open_platform_store() -> keyring_core::Result<Arc<CredentialStore>> {
+    #[cfg(target_os = "macos")]
+    return Ok(apple_native_keyring_store::keychain::Store::new()?);
+
+    #[cfg(target_os = "windows")]
+    return Ok(windows_native_keyring_store::Store::new()?);
+
+    #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))]
+    return Ok(zbus_secret_service_keyring_store::Store::new()?);
+
+    Err(keyring_core::Error::Invalid(
+        "platform".to_owned(),
+        "no OS keyring support on this platform".to_owned(),
+    ))
 }
 
 impl SecretStore for OsKeyring {
     fn set(&self, key: &str, secret: &str) -> Result<()> {
-        Self::entry(key)?.set_password(secret)?;
+        self.entry(key)?.set_password(secret)?;
         Ok(())
     }
 
     fn get(&self, key: &str) -> Result<Option<String>> {
-        match Self::entry(key)?.get_password() {
+        match self.entry(key)?.get_password() {
             Ok(secret) => Ok(Some(secret)),
-            Err(keyring::Error::NoEntry) => Ok(None),
+            Err(keyring_core::Error::NoEntry) => Ok(None),
             Err(e) => Err(e.into()),
         }
     }
 
     fn delete(&self, key: &str) -> Result<()> {
-        match Self::entry(key)?.delete_credential() {
-            Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+        match self.entry(key)?.delete_credential() {
+            Ok(()) | Err(keyring_core::Error::NoEntry) => Ok(()),
             Err(e) => Err(e.into()),
         }
+    }
+}
+
+/// Open the OS keyring once at startup, so a missing or locked keyring is
+/// reported in one clear line instead of only per session.
+pub async fn check_os_keyring() {
+    match run_blocking(|| OS_KEYRING.store().map(|_| ())).await {
+        Ok(()) => info!("OS keyring available"),
+        Err(e) => warn!(
+            "{e:#}. Access tokens will be kept in pan.db until the keyring can be \
+             opened (retried every {}s); restart pantalaimon to move them into it.",
+            STORE_RETRY_INTERVAL.as_secs()
+        ),
     }
 }
 
@@ -80,22 +177,31 @@ fn entry_key(user_id: &str, device_id: &str) -> String {
     format!("{user_id}:{device_id}")
 }
 
+/// Run a blocking keyring call on the blocking pool, giving up after
+/// [`KEYRING_TIMEOUT`].
+async fn run_blocking<T, F>(f: F) -> Result<T>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T> + Send + 'static,
+{
+    match tokio::time::timeout(KEYRING_TIMEOUT, spawn_blocking(f)).await {
+        Ok(joined) => joined.context("keyring task panicked")?,
+        Err(_) => bail!(
+            "keyring did not respond within {KEYRING_TIMEOUT:?} (locked, or waiting on an unlock prompt?)"
+        ),
+    }
+}
+
 async fn ks_set(ks: &'static dyn SecretStore, key: String, secret: String) -> Result<()> {
-    spawn_blocking(move || ks.set(&key, &secret))
-        .await
-        .context("keyring task panicked")?
+    run_blocking(move || ks.set(&key, &secret)).await
 }
 
 async fn ks_get(ks: &'static dyn SecretStore, key: String) -> Result<Option<String>> {
-    spawn_blocking(move || ks.get(&key))
-        .await
-        .context("keyring task panicked")?
+    run_blocking(move || ks.get(&key)).await
 }
 
 async fn ks_delete(ks: &'static dyn SecretStore, key: String) -> Result<()> {
-    spawn_blocking(move || ks.delete(&key))
-        .await
-        .context("keyring task panicked")?
+    run_blocking(move || ks.delete(&key)).await
 }
 
 /// Persist a newly issued access token for `(user_id, device_id)`.
@@ -128,10 +234,12 @@ pub async fn save(
 /// and the keyring if it is not where `use_keyring` says it should be.
 ///
 /// `db_token` is the value of the session's `accesstokens` row. Returns
-/// `None` when the token cannot be found; the caller should skip the session
-/// (the user has to log in through pantalaimon again). The DB row is left in
-/// place in that case, so a keyring that is only temporarily unavailable
-/// (locked, or not started yet) does not lose the session for good.
+/// `None` when the token cannot be found, and the caller skips the session.
+/// That is not fatal: the Matrix client still holds the token, and its next
+/// request through pantalaimon re-creates the session via `whoami`
+/// (`ProxyDaemon::resolve_client`), saving the token again. The DB row is
+/// left in place so a later restart can also find it once the keyring is
+/// reachable.
 pub async fn resolve(
     store: &PanStore,
     ks: &'static dyn SecretStore,
@@ -167,14 +275,14 @@ pub async fn resolve(
             Ok(None) => {
                 warn!(
                     %user_id, %device_id,
-                    "No access token in the keyring for this session; log in through pantalaimon again"
+                    "No access token in the keyring for this session; skipping it until the client's next request"
                 );
                 None
             }
             Err(e) => {
                 warn!(
                     %user_id, %device_id,
-                    "Cannot read access token from the keyring, skipping session: {e:#}"
+                    "Cannot read access token from the keyring; skipping session until the client's next request: {e:#}"
                 );
                 None
             }
@@ -198,14 +306,14 @@ pub async fn resolve(
             Ok(None) => {
                 warn!(
                     %user_id, %device_id,
-                    "Session has no access token in pan.db or the keyring; log in through pantalaimon again"
+                    "Session has no access token in pan.db or the keyring; skipping it until the client's next request"
                 );
                 None
             }
             Err(e) => {
                 warn!(
                     %user_id, %device_id,
-                    "Session's access token is in the keyring (UseKeyring was on) but the keyring is unavailable: {e:#}"
+                    "Session's access token is in the keyring (UseKeyring was on) but the keyring is unavailable; skipping session until the client's next request: {e:#}"
                 );
                 None
             }
@@ -258,6 +366,8 @@ mod tests {
     struct FakeKeyring {
         entries: Mutex<HashMap<String, String>>,
         fail: bool,
+        /// Block every call this long, like an unanswered unlock prompt.
+        hang: Option<Duration>,
     }
 
     impl FakeKeyring {
@@ -265,11 +375,22 @@ mod tests {
             Box::leak(Box::new(FakeKeyring { fail, ..Default::default() }))
         }
 
+        /// A keyring whose calls outlast `KEYRING_TIMEOUT`.
+        fn leak_hanging() -> &'static FakeKeyring {
+            Box::leak(Box::new(FakeKeyring {
+                hang: Some(KEYRING_TIMEOUT * 3),
+                ..Default::default()
+            }))
+        }
+
         fn entry(&self, user_id: &str, device_id: &str) -> Option<String> {
             self.entries.lock().unwrap().get(&entry_key(user_id, device_id)).cloned()
         }
 
         fn check(&self) -> Result<()> {
+            if let Some(hang) = self.hang {
+                std::thread::sleep(hang);
+            }
             if self.fail {
                 anyhow::bail!("no keyring available");
             }
@@ -442,5 +563,65 @@ mod tests {
         let failing = FakeKeyring::leak(true);
         delete(&store, failing, U, D).await.unwrap();
         assert_eq!(db_token(&store).await, None);
+    }
+
+    #[tokio::test]
+    async fn save_falls_back_to_db_when_keyring_hangs() {
+        let (store, _dir) = make_store().await;
+        let ks = FakeKeyring::leak_hanging();
+        save(&store, ks, true, U, D, "tok").await.unwrap();
+        assert_eq!(db_token(&store).await.as_deref(), Some("tok"));
+    }
+
+    #[tokio::test]
+    async fn resolve_keeps_db_token_when_keyring_hangs() {
+        let (store, _dir) = make_store().await;
+        let ks = FakeKeyring::leak_hanging();
+        store.save_access_token(U, D, "tok").await.unwrap();
+        let got = resolve(&store, ks, true, U, D, "tok").await;
+        assert_eq!(got.as_deref(), Some("tok"));
+        assert_eq!(db_token(&store).await.as_deref(), Some("tok"));
+    }
+
+    #[tokio::test]
+    async fn resolve_skips_session_when_keyring_hangs() {
+        let (store, _dir) = make_store().await;
+        let ks = FakeKeyring::leak_hanging();
+        store.save_access_token(U, D, "").await.unwrap();
+        let started = Instant::now();
+        assert_eq!(resolve(&store, ks, true, U, D, "").await, None);
+        assert!(started.elapsed() < KEYRING_TIMEOUT * 2, "resolve waited for the hung call");
+        assert_eq!(db_token(&store).await.as_deref(), Some(""));
+    }
+
+    #[test]
+    fn os_keyring_retries_store_open_after_interval() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        static OPENS: AtomicUsize = AtomicUsize::new(0);
+
+        // Fails the first time, like a Secret Service that is not up yet.
+        fn open() -> keyring_core::Result<Arc<CredentialStore>> {
+            if OPENS.fetch_add(1, Ordering::SeqCst) == 0 {
+                return Err(keyring_core::Error::NoStorageAccess("not started yet".into()));
+            }
+            Ok(keyring_core::mock::Store::new()?)
+        }
+
+        let ks = OsKeyring::new(open);
+        let err = ks.set("k", "v").unwrap_err().to_string();
+        assert!(err.contains("not started yet"), "{err}");
+
+        // Within the retry interval the failure is reported without reopening.
+        assert!(ks.set("k", "v").is_err());
+        assert_eq!(OPENS.load(Ordering::SeqCst), 1);
+
+        std::thread::sleep(STORE_RETRY_INTERVAL * 2);
+        ks.set("k", "v").unwrap();
+        assert_eq!(OPENS.load(Ordering::SeqCst), 2);
+
+        // The opened store is kept.
+        ks.delete("k").unwrap();
+        assert_eq!(OPENS.load(Ordering::SeqCst), 2);
     }
 }

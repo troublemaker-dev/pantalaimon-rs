@@ -89,13 +89,17 @@ Place it at `~/.config/pantalaimon/pantalaimon.conf` or pass `-c /path/to/pantal
 
 pantalaimon saves each session's access token so it can restore the session after a restart.
 
-With `UseKeyring = True` the token goes into the OS keyring: Keychain on macOS, Credential Manager on Windows, and the Secret Service (GNOME Keyring, KWallet) on Linux. `pan.db` keeps only a placeholder row for the session. If the keyring write fails, for example on a headless Linux host with no Secret Service running, pantalaimon logs a warning and stores the token in `pan.db` instead.
+With `UseKeyring = True` the token goes into the OS keyring: Keychain on macOS, Credential Manager on Windows, and the Secret Service (GNOME Keyring, KWallet) on Linux. `pan.db` keeps only a placeholder row for the session. If the keyring is unavailable, pantalaimon logs a warning and stores the token in `pan.db` instead. That covers a headless Linux host with no Secret Service, and a keyring call that gets no answer within 10 seconds, such as a locked collection or a Keychain access prompt nobody responds to. A keyring that was not running at startup is retried every 30 seconds; restart pantalaimon to move tokens saved in the meantime into it.
 
 With `UseKeyring = False` the token is stored in plain text in `pan.db`, so protect the data directory accordingly.
 
 At startup pantalaimon moves each saved token to wherever the current setting says it belongs. Changing `UseKeyring` therefore does not log anyone out. Tokens saved in `pan.db` by earlier versions move into the keyring on the first start with `UseKeyring = True`.
 
 > Versions up to 0.11.0 never wrote to the real OS keyring, even with `UseKeyring = True`; tokens were always in `pan.db`. The first start after upgrading moves them.
+
+#### Downgrading
+
+Older versions can't read tokens from the keyring: they see the empty placeholder in `pan.db` and restore every session with an empty access token. Before going back to 0.11.0 or earlier, set `UseKeyring = False` and start the current version once. That moves every token back into `pan.db`, after which the older binary works as before.
 
 ### Container config
 

@@ -142,7 +142,7 @@ INI format, `[Default]` section + one section per server. Key options:
 | `ListenAddress` | `localhost` | Use `0.0.0.0` in containers |
 | `ListenPort` | `8009` | |
 | `UseSSL` / `SSL` | `True` | Whether upstream uses HTTPS |
-| `UseKeyring` | `True` | Token in OS keyring, `pan.db` row holds `""`; falls back to `pan.db` if the keyring write fails. Set `False` in containers |
+| `UseKeyring` | `True` | Token in OS keyring, `pan.db` row holds `""`; falls back to `pan.db` if a keyring call fails or exceeds 10s. Store open is retried every 30s. Set `False` in containers |
 | `IgnoreVerification` | `False` | Skip unverified-device check |
 | `Tofu` | `False` | Trust-on-first-use: auto-trust a user's devices the first time seen; new devices added later, or a key that no longer matches, still require manual verification. No effect if `IgnoreVerification = True` |
 | `DropOldKeys` | `False` | Prune duplicate Megolm sessions on startup |

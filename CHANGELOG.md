@@ -4,6 +4,19 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## Unreleased
+
+### Fixed
+- `UseKeyring = True` now stores access tokens in the OS keyring (Keychain, Credential Manager, Secret Service). Previously the keyring crate ran on its in-memory mock store and every token stayed in plain text in `pan.db`.
+- Sessions that a client resumes without logging in through pantalaimon no longer have their token written to `pan.db` regardless of `UseKeyring`.
+
+### Changed
+- On the first start with `UseKeyring = True`, tokens already in `pan.db` move into the keyring. Switching `UseKeyring` off moves them back. **Downgrading** to 0.11.0 or earlier requires one start with `UseKeyring = False` first; see the README.
+- If the keyring is unavailable or does not answer within 10 seconds, the token is kept in `pan.db` with a warning, so login and startup never hang on a locked keyring.
+- Upgraded reqwest to 0.13 (rustls only; OpenSSL is no longer a dependency), zbus to 6, dirs to 7 and clap_mangen to 0.3.
+
+---
+
 ## 0.11.0 — Rust rewrite
 
 Complete rewrite in Rust. The Python implementation and its libolm dependency have been removed.

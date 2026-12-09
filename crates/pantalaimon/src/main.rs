@@ -128,6 +128,10 @@ async fn main() -> Result<()> {
         daemons.insert(server_name.clone(), daemon);
     }
 
+    if pan_conf.servers.values().any(|s| s.use_keyring) {
+        tokens::check_os_keyring().await;
+    }
+
     // Restore PanClients for every user that was logged in during a previous run.
     for (server_name, server_conf) in &pan_conf.servers {
         let sessions = store.load_session_tokens(server_name).await?;
@@ -138,17 +142,30 @@ async fn main() -> Result<()> {
             info!(server = %server_name, count = sessions.len(), "Restoring saved sessions");
         }
 
-        for (user_id, device_id, db_token) in sessions {
-            let Some(token) = tokens::resolve(
-                &store,
-                &tokens::OS_KEYRING,
-                server_conf.use_keyring,
-                &user_id,
-                &device_id,
-                &db_token,
-            )
-            .await
-            else {
+        // Resolve every session's token concurrently: each keyring call can
+        // take up to its timeout when the keyring is locked, and the HTTP
+        // listener does not start until this loop is done.
+        let resolved = futures_util::future::join_all(sessions.into_iter().map(
+            |(user_id, device_id, db_token)| {
+                let store = &store;
+                async move {
+                    let token = tokens::resolve(
+                        store,
+                        &tokens::OS_KEYRING,
+                        server_conf.use_keyring,
+                        &user_id,
+                        &device_id,
+                        &db_token,
+                    )
+                    .await;
+                    (user_id, device_id, token)
+                }
+            },
+        ))
+        .await;
+
+        for (user_id, device_id, token) in resolved {
+            let Some(token) = token else {
                 continue;
             };
 
