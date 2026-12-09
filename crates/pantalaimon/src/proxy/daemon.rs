@@ -294,7 +294,7 @@ impl ProxyDaemon {
     }
 
     /// True if `client` is the user's registered client.
-    fn is_registered(&self, client: &Arc<PanClient>) -> bool {
+    pub fn is_registered(&self, client: &Arc<PanClient>) -> bool {
         self.pan_clients.get(&client.user_id).is_some_and(|c| Arc::ptr_eq(&c, client))
     }
 
@@ -688,6 +688,12 @@ impl ProxyDaemon {
             // switch the client's token (and the saved one) only when its
             // current token is dead; otherwise just accept this token too.
             if existing.device_id == device_id {
+                // The client's own token, e.g. registered by a login that
+                // finished while this request waited for the user lock.
+                if existing.access_token() == token {
+                    self.token_to_user.insert(token.to_owned(), user_id);
+                    return ClientLookup::Found(existing);
+                }
                 // Map it either way; `lookup_client` moves the client to it
                 // later if the current token dies first.
                 self.add_extra_token(&user_id, token);

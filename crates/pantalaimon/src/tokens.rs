@@ -336,9 +336,15 @@ where
         result
     });
 
-    let _abandon = AbandonOnDrop { state, gate };
+    let _abandon = AbandonOnDrop { state: state.clone(), gate };
     match tokio::time::timeout_at(deadline, task).await {
-        Ok(joined) => joined.context("keyring task panicked")?,
+        Ok(joined) => {
+            // The thread is gone either way. If `f` panicked it never
+            // reached its own DONE swap; without this the guard would count
+            // it as hung forever and every later call would fail fast.
+            state.store(DONE, Ordering::Release);
+            joined.context("keyring task panicked")?
+        }
         Err(_) => bail!(
             "keyring did not respond within {KEYRING_TIMEOUT:?} (locked, or waiting on an unlock prompt?)"
         ),
@@ -533,6 +539,8 @@ mod tests {
         hang: Option<Duration>,
         /// Calls that reached the store (i.e. got a blocking thread).
         calls: AtomicUsize,
+        /// Panic in the next call, like a buggy keyring backend.
+        panic_next: std::sync::atomic::AtomicBool,
         gate: CallGate,
     }
 
@@ -555,6 +563,9 @@ mod tests {
 
         fn check(&self) -> Result<()> {
             self.calls.fetch_add(1, Ordering::SeqCst);
+            if self.panic_next.swap(false, Ordering::SeqCst) {
+                panic!("keyring backend panicked");
+            }
             if let Some(hang) = self.hang {
                 std::thread::sleep(hang);
             }
@@ -800,6 +811,22 @@ mod tests {
         let before = ks.calls.load(Ordering::SeqCst);
         save(store, ks, true, U, "AFTER", "tok").await.unwrap();
         assert_eq!(ks.calls.load(Ordering::SeqCst), before + 1);
+    }
+
+    /// A keyring call that panics must not leave the gate thinking a call is
+    /// still stuck (which would send every later token to pan.db).
+    #[tokio::test]
+    async fn panicking_keyring_call_does_not_wedge_gate() {
+        let (store, _dir) = make_store().await;
+        let ks = FakeKeyring::leak(false);
+        ks.panic_next.store(true, Ordering::SeqCst);
+        save(&store, ks, true, U, D, "first").await.unwrap();
+        assert_eq!(db_token(&store).await.as_deref(), Some("first"));
+        assert_eq!(ks.gate.hung.load(Ordering::SeqCst), 0);
+
+        save(&store, ks, true, U, D, "second").await.unwrap();
+        assert_eq!(ks.entry(U, D).as_deref(), Some("second"));
+        assert_eq!(db_token(&store).await.as_deref(), Some(""));
     }
 
     /// A caller that stops waiting before the timeout (its future dropped,

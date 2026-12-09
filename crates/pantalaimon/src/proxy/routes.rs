@@ -71,6 +71,81 @@ struct LoginResponse {
     access_token: String,
 }
 
+/// Everything pantalaimon does after a successful upstream login: replace
+/// the user's saved session and served client with this device's.
+async fn finish_login(daemon: Arc<ProxyDaemon>, lr: LoginResponse) {
+    let _user = daemon.lock_user(&lr.user_id).await;
+
+    // pantalaimon serves one device per user, and this login
+    // replaces whichever device it served before. Drop the old
+    // device's saved token so a restart can't restore it in
+    // place of this one. Its crypto store is kept: that device
+    // may still be logged in upstream.
+    daemon
+        .purge_other_sessions(&lr.user_id, Some(&lr.device_id), false)
+        .await;
+
+    if let Err(e) = tokens::save(
+        &daemon.store,
+        &tokens::OS_KEYRING,
+        daemon.server_conf.use_keyring,
+        &lr.user_id,
+        &lr.device_id,
+        &lr.access_token,
+    )
+    .await
+    {
+        warn!("Failed to save access token: {e:#}");
+    }
+
+    if let Err(e) =
+        daemon.store.save_server_user(&daemon.name, &lr.user_id).await
+    {
+        warn!("Failed to save server user to DB: {e}");
+    }
+
+    // Same device as the served client (e.g. re-login after a
+    // soft logout keeps the device_id): keep that client and
+    // switch its token. A second PanClient would open a second
+    // OlmMachine on the same crypto store while the first is
+    // still running, and the two would diverge.
+    let existing = daemon.pan_clients.get(&lr.user_id).map(|c| c.clone());
+    if let Some(existing) = existing.filter(|c| c.device_id == lr.device_id) {
+        info!(user_id = %lr.user_id, device_id = %lr.device_id, "Re-login of served device; keeping its client");
+        daemon.relogin_client(&existing, &lr.access_token);
+        return;
+    }
+
+    let user_id = lr.user_id.clone();
+    match PanClient::new(
+        lr.user_id,
+        lr.device_id,
+        lr.access_token,
+        daemon.server_conf.clone(),
+        daemon.store.clone(),
+        &daemon.data_dir,
+        daemon.http_client.clone(),
+        daemon.ui_tx.clone(),
+    )
+    .await
+    {
+        Ok(client) => {
+            let client = Arc::new(client);
+            client.clone().start_sync().await;
+            daemon.register_client(client);
+        }
+        Err(e) => {
+            // The old device's saved session is already gone
+            // and this device's is saved; stop serving the old
+            // device so this one's next request retries the
+            // client setup instead of being refused as a
+            // second device.
+            warn!("Failed to create PanClient: {e}");
+            daemon.remove_client(&user_id);
+        }
+    }
+}
+
 /// `POST /_matrix/client/{r0,v3}/login`
 pub async fn login(
     State(daemon): State<Arc<ProxyDaemon>>,
@@ -100,75 +175,14 @@ pub async fn login(
         match serde_json::from_slice::<LoginResponse>(&resp_bytes) {
             Ok(lr) => {
                 info!(user_id = %lr.user_id, device_id = %lr.device_id, "Login captured");
-                let _user = daemon.lock_user(&lr.user_id).await;
-
-                // pantalaimon serves one device per user, and this login
-                // replaces whichever device it served before. Drop the old
-                // device's saved token so a restart can't restore it in
-                // place of this one. Its crypto store is kept: that device
-                // may still be logged in upstream.
-                daemon
-                    .purge_other_sessions(&lr.user_id, Some(&lr.device_id), false)
-                    .await;
-
-                if let Err(e) = tokens::save(
-                    &daemon.store,
-                    &tokens::OS_KEYRING,
-                    daemon.server_conf.use_keyring,
-                    &lr.user_id,
-                    &lr.device_id,
-                    &lr.access_token,
-                )
-                .await
-                {
-                    warn!("Failed to save access token: {e:#}");
-                }
-
-                if let Err(e) =
-                    daemon.store.save_server_user(&daemon.name, &lr.user_id).await
-                {
-                    warn!("Failed to save server user to DB: {e}");
-                }
-
-                // Same device as the served client (e.g. re-login after a
-                // soft logout keeps the device_id): keep that client and
-                // switch its token. A second PanClient would open a second
-                // OlmMachine on the same crypto store while the first is
-                // still running, and the two would diverge.
-                let existing = daemon.pan_clients.get(&lr.user_id).map(|c| c.clone());
-                if let Some(existing) = existing.filter(|c| c.device_id == lr.device_id) {
-                    info!(user_id = %lr.user_id, device_id = %lr.device_id, "Re-login of served device; keeping its client");
-                    daemon.relogin_client(&existing, &lr.access_token);
-                    return build_response(status, resp_headers, resp_bytes);
-                }
-
-                let user_id = lr.user_id.clone();
-                match PanClient::new(
-                    lr.user_id,
-                    lr.device_id,
-                    lr.access_token,
-                    daemon.server_conf.clone(),
-                    daemon.store.clone(),
-                    &daemon.data_dir,
-                    daemon.http_client.clone(),
-                    daemon.ui_tx.clone(),
-                )
-                .await
-                {
-                    Ok(client) => {
-                        let client = Arc::new(client);
-                        client.clone().start_sync().await;
-                        daemon.register_client(client);
-                    }
-                    Err(e) => {
-                        // The old device's saved session is already gone
-                        // and this device's is saved; stop serving the old
-                        // device so this one's next request retries the
-                        // client setup instead of being refused as a
-                        // second device.
-                        warn!("Failed to create PanClient: {e}");
-                        daemon.remove_client(&user_id);
-                    }
+                // Run the bookkeeping in its own task: if the client drops
+                // the connection, hyper drops this handler, and stopping
+                // halfway (old device's session purged, new client not yet
+                // registered) would leave the new device refused as a
+                // second device.
+                let task = tokio::spawn(finish_login(daemon.clone(), lr));
+                if let Err(e) = task.await {
+                    warn!("Login bookkeeping task failed: {e}");
                 }
             }
             Err(e) => warn!("Could not parse login response: {e}"),
@@ -202,7 +216,11 @@ pub async fn logout(
                 daemon.settle_token(tok).await;
             }
             let _user = daemon.lock_user(&client.user_id).await;
-            daemon.remove_client(&client.user_id);
+            // Only if it is still the served client: a login of another
+            // device may have replaced it since it was resolved.
+            if daemon.is_registered(&client) {
+                daemon.remove_client(&client.user_id);
+            }
             daemon.purge_session(&client.user_id, &client.device_id, true).await;
         }
     }
