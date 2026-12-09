@@ -27,12 +27,12 @@ keyring = "3"
 configparser = "3"
 dashmap = "6"
 bytes = "1"
-dirs = "5"
+dirs = "7"
 futures-util = "0.3"
 http = "1"
 url = { version = "2", features = ["serde"] }
 indexmap = "2"
-clap_mangen = "0.2"
+clap_mangen = "0.3"
 rpassword = "7"
 matrix-sdk-crypto = { version = "0.20.0", features = ["automatic-room-key-forwarding"] }
 matrix-sdk-sqlite = { version = "0.20.0", features = ["crypto-store"] }
