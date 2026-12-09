@@ -76,6 +76,12 @@ pub struct ProxyDaemon {
 /// How long a second-device refusal is remembered.
 const REFUSAL_TTL: Duration = Duration::from_secs(30);
 
+/// Deadline for one whoami call. Set per request rather than on the shared
+/// client, which also carries long-poll `/sync`. Startup restore and the
+/// per-token `resolving` lock both wait on whoami, so it must not hang on a
+/// blackholed homeserver.
+const WHOAMI_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// Result of looking up the `PanClient` for an access token.
 pub enum ClientLookup {
     Found(Arc<PanClient>),
@@ -196,7 +202,8 @@ impl ProxyDaemon {
     /// `sessions` is (user_id, device_id, token), oldest first. Before
     /// pantalaimon kept one device per user, logins never removed the
     /// previous device's row, so a user may have several. For those, each
-    /// token is checked with whoami: devices logged out upstream are purged;
+    /// token is checked with whoami: rejected tokens are dropped (crypto
+    /// store kept);
     /// of the rest (valid, expired-but-alive, or unknown because whoami
     /// failed) the most recently created is restored. If more than one may
     /// still be alive, the others are kept on disk and a warning names them.
@@ -224,8 +231,10 @@ impl ProxyDaemon {
             for ((device_id, token), check) in devices.into_iter().zip(checks) {
                 match check {
                     Whoami::Rejected { soft_logout: false } => {
-                        info!(%user_id, %device_id, "Saved session was logged out upstream; removing it");
-                        self.purge_session(&user_id, &device_id, true).await;
+                        info!(%user_id, %device_id, "Saved session's token is no longer valid; removing it");
+                        // Token only; see create_client_for_token on why the
+                        // crypto store is kept.
+                        self.purge_session(&user_id, &device_id, false).await;
                     }
                     _ => alive.push((device_id, token)),
                 }
@@ -347,7 +356,14 @@ impl ProxyDaemon {
         let base = self.server_conf.homeserver.as_str().trim_end_matches('/');
         let url = format!("{base}/_matrix/client/v3/account/whoami");
 
-        let resp = match self.http_client.get(&url).bearer_auth(token).send().await {
+        let resp = match self
+            .http_client
+            .get(&url)
+            .bearer_auth(token)
+            .timeout(WHOAMI_TIMEOUT)
+            .send()
+            .await
+        {
             Ok(resp) => resp,
             Err(e) => {
                 warn!("whoami request failed: {e}");
@@ -403,21 +419,31 @@ impl ProxyDaemon {
         };
 
         if let Some(existing) = self.pan_clients.get(&user_id).map(|r| r.clone()) {
-            // Same device with a new token (refresh, or re-login upstream):
-            // the old token is dead, so the client switches to this one and
-            // it becomes the saved token.
+            // Same device, different token. Under refresh tokens the old
+            // token often stays valid until it expires, and a long-poll
+            // started with it can come back after the client moved on. So
+            // switch the client's token (and the saved one) only when its
+            // current token is dead; otherwise just accept this token too.
             if existing.device_id == device_id {
-                info!(%user_id, %device_id, "Access token rotated for existing session");
-                existing.set_access_token(token);
-                self.bind_token(&user_id, token);
-                self.save_session(&user_id, &device_id, token).await;
+                match self.whoami(&existing.access_token()).await {
+                    Whoami::Rejected { .. } => {
+                        info!(%user_id, %device_id, "Access token rotated for existing session");
+                        existing.set_access_token(token);
+                        self.bind_token(&user_id, token);
+                        self.save_session(&user_id, &device_id, token).await;
+                    }
+                    Whoami::Valid { .. } | Whoami::Failed => {
+                        debug!(%user_id, %device_id, "Additional token for existing session");
+                        self.token_to_user.insert(token.to_owned(), user_id);
+                    }
+                }
                 return ClientLookup::Found(existing);
             }
 
             // Another device of the same account. pantalaimon keeps one
             // client per user, and that client's Olm identity belongs to its
-            // own device. Replace the served device only if it is gone
-            // upstream (hard logout). An expired token (`soft_logout`, e.g.
+            // own device. Replace the served device only if its token is
+            // rejected outright (not just expired). An expired token (`soft_logout`, e.g.
             // short-lived tokens under refresh / MAS) means the device is
             // alive and will come back with a new token, so it keeps its
             // place and this one is refused: encrypting with the other
@@ -426,10 +452,13 @@ impl ProxyDaemon {
                 Whoami::Rejected { soft_logout: false } => {
                     info!(
                         %user_id, %device_id, stale_device_id = %existing.device_id,
-                        "Served device was logged out upstream; replacing it with this device"
+                        "Served device's token is no longer valid; replacing it with this device"
                     );
                     self.remove_client(&user_id);
-                    self.purge_session(&user_id, &existing.device_id, true).await;
+                    // Keep its crypto store: an unknown token does not prove
+                    // the device is gone (a revoked token looks the same),
+                    // and deleting a live device's keys cannot be undone.
+                    self.purge_session(&user_id, &existing.device_id, false).await;
                 }
                 Whoami::Valid { .. } | Whoami::Rejected { soft_logout: true } | Whoami::Failed => {
                     warn!(

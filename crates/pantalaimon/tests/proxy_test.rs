@@ -1168,6 +1168,7 @@ async fn test_same_device_token_rotation_updates_client() {
     let _router = do_login(router, &mock).await;
 
     mount_whoami_for(&mock, "syt_rotated", whoami_device("DEVICE1")).await;
+    mount_whoami_for(&mock, T1, token_rejected(true)).await;
     let client = match daemon.lookup_client("syt_rotated").await {
         ClientLookup::Found(c) => c,
         _ => panic!("rotated token should resolve to the existing client"),
@@ -1179,8 +1180,33 @@ async fn test_same_device_token_rotation_updates_client() {
 
     // The old token no longer maps to the client: it would need whoami,
     // which is rejected.
-    mount_whoami_for(&mock, T1, token_rejected(false)).await;
     assert!(matches!(daemon.lookup_client(T1).await, ClientLookup::NotAuthenticated));
+}
+
+/// Under refresh tokens the old token can stay valid for a while, and a
+/// long-poll started with it returns after the client moved on. A second
+/// valid token for the same device is accepted without switching the
+/// client or the saved token, so the two never flip back and forth.
+#[tokio::test]
+async fn test_second_valid_token_same_device_does_not_flip() {
+    let mock = MockServer::start().await;
+    mount_crypto_noise(&mock).await;
+    let (daemon, router, _dir) = make_daemon(&mock).await;
+    let _router = do_login(router, &mock).await;
+
+    mount_whoami_for(&mock, "syt_new", whoami_device("DEVICE1")).await;
+    mount_whoami_for(&mock, T1, whoami_device("DEVICE1")).await;
+
+    let client = match daemon.lookup_client("syt_new").await {
+        ClientLookup::Found(c) => c,
+        _ => panic!("second token for the served device should resolve"),
+    };
+    assert_eq!(client.access_token(), T1);
+    assert_eq!(saved_token(&daemon, "DEVICE1").await.as_deref(), Some(T1));
+    // Both tokens resolve to the same client.
+    assert!(matches!(daemon.lookup_client(T1).await, ClientLookup::Found(_)));
+    assert!(matches!(daemon.lookup_client("syt_new").await, ClientLookup::Found(_)));
+    assert_eq!(client.access_token(), T1);
 }
 
 /// A second device of a user whose served device is still valid is refused:
@@ -1240,8 +1266,8 @@ async fn test_stale_device_replaced_by_new_device() {
     assert_eq!(client.device_id, "DEVICE2");
     assert_eq!(saved_token(&daemon, "DEVICE2").await.as_deref(), Some("syt_device2"));
     assert_eq!(saved_token(&daemon, "DEVICE1").await, None);
-    // Hard logout upstream: the old device is gone, so is its crypto store.
-    assert!(!device1_store.exists());
+    // An unknown token does not prove the device is gone: keep its keys.
+    assert!(device1_store.exists());
 }
 
 /// An expired token (`soft_logout`, e.g. short-lived tokens under refresh
