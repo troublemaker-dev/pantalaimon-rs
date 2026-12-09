@@ -28,20 +28,20 @@ pub fn build_router(daemon: Arc<ProxyDaemon>) -> Router {
         .route("/_matrix/client/r0/createRoom", post(create_room))
         .route("/_matrix/client/v3/createRoom", post(create_room))
         // Paginated room history
-        .route("/_matrix/client/r0/rooms/:room_id/messages", get(messages))
-        .route("/_matrix/client/v3/rooms/:room_id/messages", get(messages))
+        .route("/_matrix/client/r0/rooms/{room_id}/messages", get(messages))
+        .route("/_matrix/client/v3/rooms/{room_id}/messages", get(messages))
         // Send event
         .route(
-            "/_matrix/client/r0/rooms/:room_id/send/:event_type/:txnid",
+            "/_matrix/client/r0/rooms/{room_id}/send/{event_type}/{txnid}",
             put(send_message),
         )
         .route(
-            "/_matrix/client/v3/rooms/:room_id/send/:event_type/:txnid",
+            "/_matrix/client/v3/rooms/{room_id}/send/{event_type}/{txnid}",
             put(send_message),
         )
         // Filter
-        .route("/_matrix/client/r0/user/:user_id/filter", post(filter))
-        .route("/_matrix/client/v3/user/:user_id/filter", post(filter))
+        .route("/_matrix/client/r0/user/{user_id}/filter", post(filter))
+        .route("/_matrix/client/v3/user/{user_id}/filter", post(filter))
         // Well-known
         .route("/.well-known/matrix/client", get(well_known).post(well_known))
         // Search
@@ -49,27 +49,27 @@ pub fn build_router(daemon: Arc<ProxyDaemon>) -> Router {
         .route("/_matrix/client/v3/search", post(search).options(search_opts))
         // Media download (all versioned paths)
         .route(
-            "/_matrix/media/v1/download/:server_name/:media_id",
+            "/_matrix/media/v1/download/{server_name}/{media_id}",
             get(download),
         )
         .route(
-            "/_matrix/media/v3/download/:server_name/:media_id",
+            "/_matrix/media/v3/download/{server_name}/{media_id}",
             get(download),
         )
         .route(
-            "/_matrix/media/v1/download/:server_name/:media_id/:file_name",
+            "/_matrix/media/v1/download/{server_name}/{media_id}/{file_name}",
             get(download),
         )
         .route(
-            "/_matrix/media/v3/download/:server_name/:media_id/:file_name",
+            "/_matrix/media/v3/download/{server_name}/{media_id}/{file_name}",
             get(download),
         )
         .route(
-            "/_matrix/media/r0/download/:server_name/:media_id",
+            "/_matrix/media/r0/download/{server_name}/{media_id}",
             get(download),
         )
         .route(
-            "/_matrix/media/r0/download/:server_name/:media_id/:file_name",
+            "/_matrix/media/r0/download/{server_name}/{media_id}/{file_name}",
             get(download),
         )
         // Media upload
@@ -77,11 +77,11 @@ pub fn build_router(daemon: Arc<ProxyDaemon>) -> Router {
         .route("/_matrix/media/v3/upload", post(upload))
         // Profile — PUT sets avatar (intercepted for media key injection); GET proxies through
         .route(
-            "/_matrix/client/r0/profile/:user_id/avatar_url",
+            "/_matrix/client/r0/profile/{user_id}/avatar_url",
             get(proxy_pass).put(profile),
         )
         .route(
-            "/_matrix/client/v3/profile/:user_id/avatar_url",
+            "/_matrix/client/v3/profile/{user_id}/avatar_url",
             get(proxy_pass).put(profile),
         )
         // Catch-all

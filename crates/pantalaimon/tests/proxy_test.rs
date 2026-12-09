@@ -16,7 +16,7 @@ use tempfile::TempDir;
 use tower::ServiceExt;
 use url::Url;
 use wiremock::{
-    matchers::{method, path},
+    matchers::{method, path, path_regex},
     Mock, MockServer, ResponseTemplate,
 };
 
@@ -757,4 +757,153 @@ async fn test_logout_all_purges_every_device() {
 
     assert!(store.load_access_token("@alice:localhost", "DEVICE1").await.unwrap().is_none());
     assert!(store.load_access_token("@alice:localhost", "DEVICE2").await.unwrap().is_none());
+}
+
+// ─── Route matching ───────────────────────────────────────────────────────────
+//
+// Most intercepted handlers forward to the homeserver just like the fallback,
+// so a route pattern that silently stops matching (e.g. after an axum path
+// syntax change) would not fail the tests above. These tests assert behaviour
+// that only the dedicated handler produces, for every path variant registered.
+
+/// Every registered download path form is routed to the `download` handler,
+/// which decrypts media whose keys are stored. The fallback would return the
+/// ciphertext unchanged.
+#[tokio::test]
+async fn test_download_all_route_variants_decrypt() {
+    let mock = MockServer::start().await;
+    mount_crypto_noise(&mock).await;
+
+    let (router, _store, _dir) = make_router(&mock).await;
+    let router = do_login(router, &mock).await;
+
+    let plaintext = b"route variant content";
+
+    Mock::given(method("POST"))
+        .and(path("/_matrix/media/v3/upload"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!({"content_uri": "mxc://localhost/route_test"})),
+        )
+        .mount(&mock)
+        .await;
+
+    let upload_req = Request::builder()
+        .method("POST")
+        .uri("/_matrix/media/v3/upload")
+        .header("Authorization", "Bearer syt_test_token")
+        .header("content-type", "application/octet-stream")
+        .body(Body::from(plaintext.to_vec()))
+        .unwrap();
+    let upload_resp = router.clone().oneshot(upload_req).await.unwrap();
+    assert_eq!(upload_resp.status(), 200);
+
+    let ciphertext = mock
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .find(|r| r.url.path().ends_with("/upload"))
+        .map(|r| r.body.clone())
+        .expect("proxy must have forwarded the upload");
+    assert_ne!(&ciphertext[..], plaintext, "upload must have been encrypted");
+
+    Mock::given(method("GET"))
+        .and(path_regex(r"^/_matrix/media/(v1|v3|r0)/download/localhost/route_test(/[^/]+)?$"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .append_header("content-type", "application/octet-stream")
+                .set_body_bytes(ciphertext),
+        )
+        .mount(&mock)
+        .await;
+
+    for uri in [
+        "/_matrix/media/v1/download/localhost/route_test",
+        "/_matrix/media/v3/download/localhost/route_test",
+        "/_matrix/media/r0/download/localhost/route_test",
+        "/_matrix/media/v1/download/localhost/route_test/file.bin",
+        "/_matrix/media/v3/download/localhost/route_test/file.bin",
+        "/_matrix/media/r0/download/localhost/route_test/file.bin",
+    ] {
+        let req = Request::builder().uri(uri).body(Body::empty()).unwrap();
+        let resp = router.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), 200, "{uri}");
+        let bytes = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        assert_eq!(&bytes[..], plaintext, "{uri} must be decrypted by the download handler");
+    }
+}
+
+/// Both send routes reach `send_message`, which extracts the room ID from the
+/// path and checks the room's encryption state. The fallback would forward the
+/// PUT without that check.
+#[tokio::test]
+async fn test_send_all_route_variants_intercepted() {
+    for version in ["r0", "v3"] {
+        let mock = MockServer::start().await;
+        mount_crypto_noise(&mock).await;
+
+        let (router, _store, _dir) = make_router(&mock).await;
+        let router = do_login(router, &mock).await;
+
+        Mock::given(method("GET"))
+            .and(path_regex(r"^/_matrix/client/(r0|v3)/rooms/testroom/state/m\.room\.encryption"))
+            .respond_with(
+                ResponseTemplate::new(404).set_body_json(json!({"errcode": "M_NOT_FOUND"})),
+            )
+            .expect(1)
+            .named(format!("{version} encryption state lookup"))
+            .mount(&mock)
+            .await;
+
+        let send_path = format!("/_matrix/client/{version}/rooms/testroom/send/m.room.message/txn1");
+        Mock::given(method("PUT"))
+            .and(path(send_path.as_str()))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"event_id": "$ev1:h"})))
+            .mount(&mock)
+            .await;
+
+        let req = Request::builder()
+            .method("PUT")
+            .uri(send_path.as_str())
+            .header("Authorization", "Bearer syt_test_token")
+            .header("content-type", "application/json")
+            .body(Body::from(json!({"msgtype": "m.text", "body": "hello"}).to_string()))
+            .unwrap();
+        let resp = router.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), 200, "{send_path}");
+        mock.verify().await;
+    }
+}
+
+/// Both search routes reach `search` (404 when disabled) and answer OPTIONS
+/// locally. The fallback would forward to the homeserver, which has no mocks
+/// here and would not return the M_NOT_FOUND body or a 200 for OPTIONS.
+#[tokio::test]
+async fn test_search_all_route_variants_intercepted() {
+    let mock = MockServer::start().await;
+    let (router, _store, _dir) = make_router(&mock).await;
+
+    for version in ["r0", "v3"] {
+        let uri = format!("/_matrix/client/{version}/search");
+
+        let req = Request::builder()
+            .method("POST")
+            .uri(uri.as_str())
+            .header("content-type", "application/json")
+            .body(Body::from(json!({"search_categories": {}}).to_string()))
+            .unwrap();
+        let resp = router.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), 404, "{uri}");
+        assert_eq!(body_json(resp).await["error"], "Local search is not enabled", "{uri}");
+
+        let req = Request::builder().method("OPTIONS").uri(uri.as_str()).body(Body::empty()).unwrap();
+        let resp = router.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), 200, "{uri} OPTIONS");
+    }
+
+    assert!(
+        mock.received_requests().await.unwrap().is_empty(),
+        "search routes must not reach the homeserver when search is disabled"
+    );
 }
