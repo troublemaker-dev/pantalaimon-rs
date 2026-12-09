@@ -15,7 +15,7 @@ use tracing::{debug, info, warn};
 use crate::store::MediaInfo;
 
 use crate::{
-    client::{crypto_store_dir, PanClient},
+    client::PanClient,
     error::AppError,
     proxy::daemon::{ClientLookup, ProxyDaemon},
     tokens,
@@ -101,6 +101,15 @@ pub async fn login(
             Ok(lr) => {
                 info!(user_id = %lr.user_id, device_id = %lr.device_id, "Login captured");
 
+                // pantalaimon serves one device per user, and this login
+                // replaces whichever device it served before. Drop the old
+                // device's saved token so a restart can't restore it in
+                // place of this one. Its crypto store is kept: that device
+                // may still be logged in upstream.
+                daemon
+                    .purge_other_sessions(&lr.user_id, Some(&lr.device_id), false)
+                    .await;
+
                 if let Err(e) = tokens::save(
                     &daemon.store,
                     &tokens::OS_KEYRING,
@@ -151,32 +160,6 @@ pub async fn login(
 // Logout — drop the session so a dead token isn't restored on next startup
 // ---------------------------------------------------------------------------
 
-/// Forget everything pantalaimon knows about one `(user_id, device_id)`
-/// session: the in-memory client registration is the caller's job (it
-/// differs between `logout` and `logout/all`); this handles the on-disk
-/// bits — the saved access token, the keyring entry, and the crypto store.
-async fn purge_session(daemon: &ProxyDaemon, user_id: &str, device_id: &str) {
-    info!(%user_id, %device_id, "Logout — purging session");
-
-    if let Err(e) = tokens::delete(
-        &daemon.store,
-        &tokens::OS_KEYRING,
-        daemon.server_conf.use_keyring,
-        user_id,
-        device_id,
-    )
-    .await
-    {
-        warn!(%user_id, %device_id, "Failed to delete access token: {e:#}");
-    }
-    let crypto_dir = crypto_store_dir(&daemon.data_dir, user_id, device_id);
-    if let Err(e) = tokio::fs::remove_dir_all(&crypto_dir).await {
-        if e.kind() != std::io::ErrorKind::NotFound {
-            warn!(path = %crypto_dir.display(), "Failed to remove crypto store on logout: {e}");
-        }
-    }
-}
-
 /// `POST /_matrix/client/{r0,v3}/logout` — invalidates the calling device's
 /// session only.
 pub async fn logout(
@@ -197,7 +180,7 @@ pub async fn logout(
                 daemon.settle_token(tok).await;
             }
             daemon.remove_client(&client.user_id);
-            purge_session(&daemon, &client.user_id, &client.device_id).await;
+            daemon.purge_session(&client.user_id, &client.device_id, true).await;
         }
     }
 
@@ -211,31 +194,27 @@ pub async fn logout_all(
     req: Request,
 ) -> Result<Response, AppError> {
     let token = extract_token(&req);
-    let client = match &token {
-        Some(tok) => daemon.resolve_client(tok).await,
+    // The user whose devices are being logged out. A second-device token
+    // (`Unavailable` with a known user) still identifies the user, and
+    // logout/all invalidates the served device's token too.
+    let user_id = match &token {
+        Some(tok) => match daemon.lookup_client(tok).await {
+            ClientLookup::Found(client) => Some(client.user_id.clone()),
+            ClientLookup::Unavailable { user_id } => user_id,
+            ClientLookup::NotAuthenticated => None,
+        },
         None => None,
     };
 
     let (status, resp_headers, resp_bytes) = forward_post(&daemon, req).await?;
 
     if status.is_success() {
-        if let Some(client) = client {
+        if let Some(user_id) = user_id {
             if let Some(tok) = &token {
                 daemon.settle_token(tok).await;
             }
-            let user_id = client.user_id.clone();
             daemon.remove_client(&user_id);
-
-            match daemon.store.load_session_tokens(&daemon.name).await {
-                Ok(sessions) => {
-                    for (uid, device_id, _token) in
-                        sessions.into_iter().filter(|(uid, ..)| *uid == user_id)
-                    {
-                        purge_session(&daemon, &uid, &device_id).await;
-                    }
-                }
-                Err(e) => warn!(%user_id, "load_session_tokens: {e}"),
-            }
+            daemon.purge_other_sessions(&user_id, None, true).await;
         }
     }
 
@@ -471,7 +450,7 @@ pub async fn send_message(
             // Valid-looking token but no client to encrypt with. Without one
             // pantalaimon can't tell whether the room is encrypted, so refuse
             // rather than risk sending plaintext into an encrypted room.
-            ClientLookup::Unavailable => {
+            ClientLookup::Unavailable { .. } => {
                 warn!(%room_id, "No encryption session for this token, refusing to send");
                 return Ok(matrix_error(
                     StatusCode::SERVICE_UNAVAILABLE,
@@ -623,7 +602,7 @@ pub async fn upload(
             ClientLookup::Found(_) => true,
             // Invalid token: forward and let the homeserver reject it.
             ClientLookup::NotAuthenticated => false,
-            ClientLookup::Unavailable => {
+            ClientLookup::Unavailable { .. } => {
                 warn!("No encryption session for this token, refusing upload");
                 return Ok(matrix_error(
                     StatusCode::SERVICE_UNAVAILABLE,

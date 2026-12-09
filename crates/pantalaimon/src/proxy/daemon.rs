@@ -70,9 +70,19 @@ pub enum ClientLookup {
     /// request can be forwarded; the homeserver will reject it.
     NotAuthenticated,
     /// The token may be valid but pantalaimon could not set up a client for
-    /// it (homeserver unreachable, crypto store failed to open). Requests
-    /// that need encryption must not be forwarded as plaintext.
-    Unavailable,
+    /// it (homeserver unreachable, crypto store failed to open, or a second
+    /// device of a user already served). Requests that need encryption must
+    /// not be forwarded as plaintext. `user_id` is set when whoami succeeded.
+    Unavailable { user_id: Option<String> },
+}
+
+/// Outcome of `GET /account/whoami` for one token.
+enum Whoami {
+    Valid { user_id: String, device_id: String },
+    /// 401/403. `soft_logout` means the device still exists upstream and
+    /// only the token is invalid, so its crypto state must be kept.
+    Rejected { soft_logout: bool },
+    Failed,
 }
 
 impl ProxyDaemon {
@@ -114,29 +124,74 @@ impl ProxyDaemon {
 
     /// Register a freshly created (or restored) `PanClient`.
     ///
-    /// If the same user_id already has a client, its old token mapping is
-    /// removed so stale Bearer tokens stop resolving.
+    /// Replaces any client the user already has, and drops every token
+    /// mapped to the user so stale Bearer tokens stop resolving.
     pub fn register_client(&self, client: Arc<PanClient>) {
         let user_id = client.user_id.clone();
-        let token = client.access_token.clone();
-
-        // Remove the old token → user_id entry so the old token stops working.
-        if let Some(old) = self.pan_clients.get(&user_id) {
-            self.token_to_user.remove(&old.access_token);
-        }
-
-        self.token_to_user.insert(token, user_id.clone());
+        self.bind_token(&user_id, &client.access_token());
         self.pan_clients.insert(user_id, client);
     }
 
-    /// Drop a registered `PanClient` (e.g. on logout) — removes both its
-    /// `user_id → client` entry and its `access_token → user_id`
-    /// reverse-lookup, and returns the removed client so the caller can
-    /// clean up its on-disk state.
+    /// Make `token` the only token that resolves to `user_id`.
+    fn bind_token(&self, user_id: &str, token: &str) {
+        self.token_to_user.retain(|_, u| u != user_id);
+        self.token_to_user.insert(token.to_owned(), user_id.to_owned());
+    }
+
+    /// Drop a registered `PanClient` (e.g. on logout) — removes its
+    /// `user_id → client` entry and every token mapped to the user, and
+    /// returns the removed client so the caller can clean up its on-disk
+    /// state.
     pub fn remove_client(&self, user_id: &str) -> Option<Arc<PanClient>> {
-        let (_, client) = self.pan_clients.remove(user_id)?;
-        self.token_to_user.remove(&client.access_token);
-        Some(client)
+        self.token_to_user.retain(|_, u| u != user_id);
+        self.pan_clients.remove(user_id).map(|(_, client)| client)
+    }
+
+    /// Forget a saved session on disk: its access token (DB row and keyring
+    /// entry) and, if `remove_crypto_store`, its Olm/Megolm state. Keep the
+    /// crypto store when the device may still exist upstream, so its keys
+    /// survive if it comes back.
+    pub async fn purge_session(&self, user_id: &str, device_id: &str, remove_crypto_store: bool) {
+        info!(%user_id, %device_id, remove_crypto_store, "Purging saved session");
+
+        if let Err(e) = crate::tokens::delete(
+            &self.store,
+            &crate::tokens::OS_KEYRING,
+            self.server_conf.use_keyring,
+            user_id,
+            device_id,
+        )
+        .await
+        {
+            warn!(%user_id, %device_id, "Failed to delete access token: {e:#}");
+        }
+        if remove_crypto_store {
+            let crypto_dir = crate::client::crypto_store_dir(&self.data_dir, user_id, device_id);
+            if let Err(e) = tokio::fs::remove_dir_all(&crypto_dir).await {
+                if e.kind() != std::io::ErrorKind::NotFound {
+                    warn!(path = %crypto_dir.display(), "Failed to remove crypto store: {e}");
+                }
+            }
+        }
+    }
+
+    /// Purge every saved session of `user_id` except `keep_device`.
+    pub async fn purge_other_sessions(
+        &self,
+        user_id: &str,
+        keep_device: Option<&str>,
+        remove_crypto_store: bool,
+    ) {
+        match self.store.load_session_tokens(&self.name).await {
+            Ok(sessions) => {
+                for (uid, device_id, _) in sessions {
+                    if uid == user_id && Some(device_id.as_str()) != keep_device {
+                        self.purge_session(&uid, &device_id, remove_crypto_store).await;
+                    }
+                }
+            }
+            Err(e) => warn!(%user_id, "load_session_tokens: {e}"),
+        }
     }
 
     /// Find the `PanClient` that owns `token`, or `None`. See
@@ -145,7 +200,7 @@ impl ProxyDaemon {
     pub async fn resolve_client(&self, token: &str) -> Option<Arc<PanClient>> {
         match self.lookup_client(token).await {
             ClientLookup::Found(client) => Some(client),
-            ClientLookup::NotAuthenticated | ClientLookup::Unavailable => None,
+            ClientLookup::NotAuthenticated | ClientLookup::Unavailable { .. } => None,
         }
     }
 
@@ -199,69 +254,113 @@ impl ProxyDaemon {
 
     /// Slow path of [`lookup_client`](Self::lookup_client). Call only while
     /// holding the token's `resolving` lock.
-    async fn create_client_for_token(&self, token: &str) -> ClientLookup {
+    async fn whoami(&self, token: &str) -> Whoami {
         #[derive(Deserialize)]
         struct WhoamiResp {
             user_id: String,
             device_id: Option<String>,
         }
+        #[derive(Deserialize, Default)]
+        struct ErrorResp {
+            #[serde(default)]
+            soft_logout: bool,
+        }
 
         let base = self.server_conf.homeserver.as_str().trim_end_matches('/');
         let url = format!("{base}/_matrix/client/v3/account/whoami");
 
-        let resp = match self
-            .http_client
-            .get(&url)
-            .header("authorization", format!("Bearer {token}"))
-            .send()
-            .await
-        {
+        let resp = match self.http_client.get(&url).bearer_auth(token).send().await {
             Ok(resp) => resp,
             Err(e) => {
                 warn!("whoami request failed: {e}");
-                return ClientLookup::Unavailable;
+                return Whoami::Failed;
             }
         };
 
-        if resp.status() == reqwest::StatusCode::UNAUTHORIZED
-            || resp.status() == reqwest::StatusCode::FORBIDDEN
-        {
-            return ClientLookup::NotAuthenticated;
+        let status = resp.status();
+        if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
+            let soft_logout = resp.json::<ErrorResp>().await.unwrap_or_default().soft_logout;
+            return Whoami::Rejected { soft_logout };
         }
-        if !resp.status().is_success() {
-            warn!(status = %resp.status(), "whoami failed");
-            return ClientLookup::Unavailable;
+        if !status.is_success() {
+            warn!(%status, "whoami failed");
+            return Whoami::Failed;
         }
-
-        let whoami: WhoamiResp = match resp.json().await {
-            Ok(w) => w,
+        match resp.json::<WhoamiResp>().await {
+            Ok(w) => Whoami::Valid {
+                user_id: w.user_id,
+                device_id: w.device_id.unwrap_or_else(|| "UNKNOWN".to_owned()),
+            },
             Err(e) => {
                 warn!("Could not parse whoami response: {e}");
-                return ClientLookup::Unavailable;
+                Whoami::Failed
             }
-        };
-        let user_id = whoami.user_id;
-        let device_id = whoami.device_id.unwrap_or_else(|| "UNKNOWN".to_owned());
+        }
+    }
 
-        // A PanClient for this user already exists under a different token.
-        if let Some(client) = self.pan_clients.get(&user_id).map(|r| r.clone()) {
-            // Same device (e.g. the token was refreshed): use that client.
-            if client.device_id == device_id {
-                self.token_to_user.insert(token.to_owned(), user_id);
-                return ClientLookup::Found(client);
+    /// Persist `token` as the saved session for `(user_id, device_id)`.
+    async fn save_session(&self, user_id: &str, device_id: &str, token: &str) {
+        if let Err(e) = crate::tokens::save(
+            &self.store,
+            &crate::tokens::OS_KEYRING,
+            self.server_conf.use_keyring,
+            user_id,
+            device_id,
+            token,
+        )
+        .await
+        {
+            warn!(%user_id, "Failed to save access token: {e:#}");
+        }
+        if let Err(e) = self.store.save_server_user(&self.name, user_id).await {
+            warn!(%user_id, "save_server_user: {e}");
+        }
+    }
+
+    async fn create_client_for_token(&self, token: &str) -> ClientLookup {
+        let (user_id, device_id) = match self.whoami(token).await {
+            Whoami::Valid { user_id, device_id } => (user_id, device_id),
+            Whoami::Rejected { .. } => return ClientLookup::NotAuthenticated,
+            Whoami::Failed => return ClientLookup::Unavailable { user_id: None },
+        };
+
+        if let Some(existing) = self.pan_clients.get(&user_id).map(|r| r.clone()) {
+            // Same device with a new token (refresh, or re-login upstream):
+            // the old token is dead, so the client switches to this one and
+            // it becomes the saved token.
+            if existing.device_id == device_id {
+                info!(%user_id, %device_id, "Access token rotated for existing session");
+                existing.set_access_token(token);
+                self.bind_token(&user_id, token);
+                self.save_session(&user_id, &device_id, token).await;
+                return ClientLookup::Found(existing);
             }
+
             // Another device of the same account. pantalaimon keeps one
-            // client per user, and that client's Olm identity belongs to
-            // its own device: encrypting with it would send as the wrong
-            // device, and a logout on this token would purge the other
-            // device's session. Refuse instead (sends and uploads get 503,
-            // never plaintext).
-            warn!(
-                %user_id, %device_id, existing_device_id = %client.device_id,
-                "Token belongs to a second device of a user pantalaimon already serves; \
-                 only one device per user is supported"
-            );
-            return ClientLookup::Unavailable;
+            // client per user, and that client's Olm identity belongs to its
+            // own device. If that device is still live, refuse this one:
+            // encrypting with the other identity would send as the wrong
+            // device. If its token is dead, it is stale; replace it.
+            match self.whoami(&existing.access_token()).await {
+                Whoami::Rejected { soft_logout } => {
+                    info!(
+                        %user_id, %device_id, stale_device_id = %existing.device_id,
+                        "Existing session's token is no longer valid; replacing it with this device"
+                    );
+                    self.remove_client(&user_id);
+                    // A soft-logged-out device still exists upstream: keep
+                    // its keys in case it comes back with a new token.
+                    self.purge_session(&user_id, &existing.device_id, !soft_logout).await;
+                }
+                Whoami::Valid { .. } | Whoami::Failed => {
+                    warn!(
+                        %user_id, %device_id, existing_device_id = %existing.device_id,
+                        "Token belongs to a second device of a user pantalaimon already serves; \
+                         only one device per user is supported"
+                    );
+                    return ClientLookup::Unavailable { user_id: Some(user_id) };
+                }
+            }
         }
 
         // No PanClient yet — the user has a valid token but this daemon
@@ -286,7 +385,7 @@ impl ProxyDaemon {
             Ok(client) => Arc::new(client),
             Err(e) => {
                 warn!(%user_id, "auto-create PanClient failed: {e}");
-                return ClientLookup::Unavailable;
+                return ClientLookup::Unavailable { user_id: Some(user_id) };
             }
         };
         client.clone().start_sync().await;
@@ -298,21 +397,7 @@ impl ProxyDaemon {
         // logout can wait for it (see `settle_token`). Doing this in a
         // detached task let a slow save land after logout's delete and
         // resurrect the session.
-        if let Err(e) = crate::tokens::save(
-            &self.store,
-            &crate::tokens::OS_KEYRING,
-            self.server_conf.use_keyring,
-            &user_id,
-            &device_id,
-            token,
-        )
-        .await
-        {
-            warn!(%user_id, "Failed to save access token: {e:#}");
-        }
-        if let Err(e) = self.store.save_server_user(&self.name, &user_id).await {
-            warn!(%user_id, "save_server_user: {e}");
-        }
+        self.save_session(&user_id, &device_id, token).await;
 
         ClientLookup::Found(client)
     }

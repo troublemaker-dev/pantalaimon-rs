@@ -19,7 +19,7 @@ use tempfile::TempDir;
 use tower::ServiceExt;
 use url::Url;
 use wiremock::{
-    matchers::{method, path, path_regex},
+    matchers::{header, method, path, path_regex},
     Mock, MockServer, ResponseTemplate,
 };
 
@@ -1121,9 +1121,70 @@ async fn test_logout_as_first_request_leaves_no_saved_session() {
     assert!(daemon.store.load_session_tokens("test").await.unwrap().is_empty());
 }
 
-/// A second device of a user who already has a PanClient (here DEVICE1,
-/// logged in through the proxy) must not be served by DEVICE1's client:
-/// its sends are refused, and its logout leaves DEVICE1's session alone.
+// ─── One device per user: rotation, stale devices, second devices ────────────
+
+const T1: &str = "syt_test_token"; // DEVICE1, from login_json()
+
+/// whoami for one specific token.
+async fn mount_whoami_for(mock: &MockServer, token: &str, response: ResponseTemplate) {
+    Mock::given(method("GET"))
+        .and(path("/_matrix/client/v3/account/whoami"))
+        .and(header("authorization", format!("Bearer {token}").as_str()))
+        .respond_with(response)
+        .mount(mock)
+        .await;
+}
+
+fn whoami_device(device_id: &str) -> ResponseTemplate {
+    ResponseTemplate::new(200)
+        .set_body_json(json!({"user_id": "@alice:localhost", "device_id": device_id}))
+}
+
+fn token_rejected(soft_logout: bool) -> ResponseTemplate {
+    ResponseTemplate::new(401)
+        .set_body_json(json!({"errcode": "M_UNKNOWN_TOKEN", "soft_logout": soft_logout}))
+}
+
+async fn saved_token(daemon: &ProxyDaemon, device_id: &str) -> Option<String> {
+    daemon.store.load_access_token("@alice:localhost", device_id).await.unwrap()
+}
+
+fn post(uri: &str, token: &str) -> Request<Body> {
+    Request::builder()
+        .method("POST")
+        .uri(uri)
+        .header("Authorization", format!("Bearer {token}"))
+        .body(Body::from("{}"))
+        .unwrap()
+}
+
+/// A new token for the same device (refresh / re-login upstream) switches
+/// the existing client to it, saves it, and retires the old token.
+#[tokio::test]
+async fn test_same_device_token_rotation_updates_client() {
+    let mock = MockServer::start().await;
+    mount_crypto_noise(&mock).await;
+    let (daemon, router, _dir) = make_daemon(&mock).await;
+    let _router = do_login(router, &mock).await;
+
+    mount_whoami_for(&mock, "syt_rotated", whoami_device("DEVICE1")).await;
+    let client = match daemon.lookup_client("syt_rotated").await {
+        ClientLookup::Found(c) => c,
+        _ => panic!("rotated token should resolve to the existing client"),
+    };
+    assert_eq!(client.device_id, "DEVICE1");
+    // Every crypto call (keys/upload, keys/claim, sendToDevice…) uses this.
+    assert_eq!(client.access_token(), "syt_rotated");
+    assert_eq!(saved_token(&daemon, "DEVICE1").await.as_deref(), Some("syt_rotated"));
+
+    // The old token no longer maps to the client: it would need whoami,
+    // which is rejected.
+    mount_whoami_for(&mock, T1, token_rejected(false)).await;
+    assert!(matches!(daemon.lookup_client(T1).await, ClientLookup::NotAuthenticated));
+}
+
+/// A second device of a user whose served device is still valid is refused:
+/// its sends get 503, and its logout leaves the other session alone.
 #[tokio::test]
 async fn test_second_device_of_same_user_not_aliased() {
     let mock = MockServer::start().await;
@@ -1131,14 +1192,8 @@ async fn test_second_device_of_same_user_not_aliased() {
     let (daemon, router, _dir) = make_daemon(&mock).await;
     let router = do_login(router, &mock).await;
 
-    mount_whoami(
-        &mock,
-        ResponseTemplate::new(200)
-            .set_body_json(json!({"user_id": "@alice:localhost", "device_id": "DEVICE2"})),
-        // lookup, send and logout each check the token (no negative cache).
-        3,
-    )
-    .await;
+    mount_whoami_for(&mock, "syt_device2", whoami_device("DEVICE2")).await;
+    mount_whoami_for(&mock, T1, whoami_device("DEVICE1")).await;
     Mock::given(method("PUT"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({"event_id": "$x:h"})))
         .expect(0)
@@ -1150,24 +1205,114 @@ async fn test_second_device_of_same_user_not_aliased() {
         .mount(&mock)
         .await;
 
-    assert!(matches!(daemon.lookup_client("syt_device2").await, ClientLookup::Unavailable));
+    assert!(matches!(daemon.lookup_client("syt_device2").await, ClientLookup::Unavailable { .. }));
 
     let resp = router.clone().oneshot(send_request("syt_device2")).await.unwrap();
     assert_eq!(resp.status(), 503);
 
-    let req = Request::builder()
-        .method("POST")
-        .uri("/_matrix/client/v3/logout")
-        .header("Authorization", "Bearer syt_device2")
-        .body(Body::from("{}"))
-        .unwrap();
-    assert_eq!(router.oneshot(req).await.unwrap().status(), 200);
+    let resp = router.oneshot(post("/_matrix/client/v3/logout", "syt_device2")).await.unwrap();
+    assert_eq!(resp.status(), 200);
 
-    // DEVICE1 is still registered and still saved.
-    let client = daemon.resolve_client("syt_test_token").await.expect("DEVICE1 client");
+    let client = daemon.resolve_client(T1).await.expect("DEVICE1 client");
     assert_eq!(client.device_id, "DEVICE1");
-    assert_eq!(
-        daemon.store.load_access_token("@alice:localhost", "DEVICE1").await.unwrap().as_deref(),
-        Some("syt_test_token"),
-    );
+    assert_eq!(saved_token(&daemon, "DEVICE1").await.as_deref(), Some(T1));
+}
+
+/// If the served device's token is dead (logged out upstream without going
+/// through pantalaimon), a new device of the same user replaces it.
+#[tokio::test]
+async fn test_stale_device_replaced_by_new_device() {
+    let mock = MockServer::start().await;
+    mount_crypto_noise(&mock).await;
+    let (daemon, router, dir) = make_daemon(&mock).await;
+    let _router = do_login(router, &mock).await;
+    let device1_store =
+        pantalaimon::client::crypto_store_dir(dir.path(), "@alice:localhost", "DEVICE1");
+    assert!(device1_store.exists());
+
+    mount_whoami_for(&mock, "syt_device2", whoami_device("DEVICE2")).await;
+    mount_whoami_for(&mock, T1, token_rejected(false)).await;
+
+    let client = match daemon.lookup_client("syt_device2").await {
+        ClientLookup::Found(c) => c,
+        _ => panic!("new device should replace the stale one"),
+    };
+    assert_eq!(client.device_id, "DEVICE2");
+    assert_eq!(saved_token(&daemon, "DEVICE2").await.as_deref(), Some("syt_device2"));
+    assert_eq!(saved_token(&daemon, "DEVICE1").await, None);
+    // Hard logout upstream: the old device is gone, so is its crypto store.
+    assert!(!device1_store.exists());
+}
+
+/// A soft-logged-out device still exists upstream: replacing it keeps its
+/// crypto store.
+#[tokio::test]
+async fn test_soft_logged_out_device_keeps_crypto_store() {
+    let mock = MockServer::start().await;
+    mount_crypto_noise(&mock).await;
+    let (daemon, router, dir) = make_daemon(&mock).await;
+    let _router = do_login(router, &mock).await;
+    let device1_store =
+        pantalaimon::client::crypto_store_dir(dir.path(), "@alice:localhost", "DEVICE1");
+
+    mount_whoami_for(&mock, "syt_device2", whoami_device("DEVICE2")).await;
+    mount_whoami_for(&mock, T1, token_rejected(true)).await;
+
+    assert!(matches!(daemon.lookup_client("syt_device2").await, ClientLookup::Found(_)));
+    assert_eq!(saved_token(&daemon, "DEVICE1").await, None);
+    assert!(device1_store.exists());
+}
+
+/// Logging in through pantalaimon as a new device drops the previous
+/// device's saved token, so a restart restores the new one.
+#[tokio::test]
+async fn test_login_as_new_device_drops_old_saved_session() {
+    let mock = MockServer::start().await;
+    mount_crypto_noise(&mock).await;
+    let (daemon, router, _dir) = make_daemon(&mock).await;
+    let router = do_login(router, &mock).await;
+    assert_eq!(saved_token(&daemon, "DEVICE1").await.as_deref(), Some(T1));
+
+    mock.reset().await;
+    mount_crypto_noise(&mock).await;
+    Mock::given(method("POST"))
+        .and(path("/_matrix/client/v3/login"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "user_id": "@alice:localhost",
+            "device_id": "DEVICE2",
+            "access_token": "syt_device2",
+        })))
+        .mount(&mock)
+        .await;
+    let resp = router.oneshot(post("/_matrix/client/v3/login", "")).await.unwrap();
+    assert_eq!(resp.status(), 200);
+
+    assert_eq!(saved_token(&daemon, "DEVICE1").await, None);
+    assert_eq!(saved_token(&daemon, "DEVICE2").await.as_deref(), Some("syt_device2"));
+    let sessions = daemon.store.load_session_tokens("test").await.unwrap();
+    assert_eq!(sessions.len(), 1);
+}
+
+/// logout/all from a second device (which pantalaimon refuses to serve)
+/// still purges the served device: upstream just invalidated its token.
+#[tokio::test]
+async fn test_logout_all_from_second_device_purges_served_device() {
+    let mock = MockServer::start().await;
+    mount_crypto_noise(&mock).await;
+    let (daemon, router, _dir) = make_daemon(&mock).await;
+    let router = do_login(router, &mock).await;
+
+    mount_whoami_for(&mock, "syt_device2", whoami_device("DEVICE2")).await;
+    mount_whoami_for(&mock, T1, whoami_device("DEVICE1")).await;
+    Mock::given(method("POST"))
+        .and(path("/_matrix/client/v3/logout/all"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+        .mount(&mock)
+        .await;
+
+    let resp = router.oneshot(post("/_matrix/client/v3/logout/all", "syt_device2")).await.unwrap();
+    assert_eq!(resp.status(), 200);
+
+    assert_eq!(saved_token(&daemon, "DEVICE1").await, None);
+    assert!(daemon.pan_clients.get("@alice:localhost").is_none());
 }

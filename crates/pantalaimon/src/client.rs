@@ -127,7 +127,10 @@ fn prune_old_inbound_sessions(db_path: &PathBuf) -> Result<usize> {
 pub struct PanClient {
     pub user_id: String,
     pub device_id: String,
-    pub access_token: String,
+    /// Current access token. Swappable because a client may rotate its
+    /// token for the same device (refresh, or re-login upstream); see
+    /// `ProxyDaemon::create_client_for_token`.
+    access_token: std::sync::RwLock<String>,
     server_conf: ServerConfig,
     store: Arc<PanStore>,
     olm: OlmMachine,
@@ -161,6 +164,16 @@ pub struct PanClient {
 }
 
 impl PanClient {
+    /// The access token this client currently uses for homeserver calls.
+    pub fn access_token(&self) -> String {
+        self.access_token.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Switch to a new access token for the same device.
+    pub fn set_access_token(&self, token: &str) {
+        *self.access_token.write().unwrap_or_else(|e| e.into_inner()) = token.to_owned();
+    }
+
     pub async fn new(
         user_id: String,
         device_id: String,
@@ -202,7 +215,7 @@ impl PanClient {
         Ok(Self {
             user_id,
             device_id,
-            access_token,
+            access_token: std::sync::RwLock::new(access_token),
             server_conf,
             store,
             olm,
@@ -241,7 +254,7 @@ impl PanClient {
         let encrypted = self
             .http_client
             .get(&url)
-            .bearer_auth(&self.access_token)
+            .bearer_auth(self.access_token())
             .send()
             .await
             .map(|r| r.status().is_success())
@@ -532,7 +545,7 @@ impl PanClient {
             .await?
         {
             let base = self.server_conf.homeserver.as_str().trim_end_matches('/');
-            self.send_keys_claim(base, &self.access_token, &claim_req, &txn_id)
+            self.send_keys_claim(base, &self.access_token(), &claim_req, &txn_id)
                 .await?;
             self.process_outgoing_requests().await;
         }
@@ -551,7 +564,7 @@ impl PanClient {
         for req in &share_reqs {
             let txn_id = req.txn_id.clone();
             if let Err(e) = self
-                .send_to_device(base, &self.access_token, req, &txn_id)
+                .send_to_device(base, &self.access_token(), req, &txn_id)
                 .await
             {
                 warn!("share_room_key to-device: {e}");
@@ -672,7 +685,7 @@ impl PanClient {
         if let Ok(resp) = self
             .http_client
             .get(&url)
-            .bearer_auth(&self.access_token)
+            .bearer_auth(self.access_token())
             .send()
             .await
         {
@@ -731,7 +744,7 @@ impl PanClient {
         match req.request() {
             AnyOutgoingRequest::ToDeviceRequest(r) => {
                 if let Err(e) = self
-                    .send_to_device(base, &self.access_token, r, req.request_id())
+                    .send_to_device(base, &self.access_token(), r, req.request_id())
                     .await
                 {
                     warn!("room key request to-device: {e}");
@@ -755,7 +768,7 @@ impl PanClient {
         };
 
         let base = self.server_conf.homeserver.as_str().trim_end_matches('/');
-        let token = &self.access_token;
+        let token = &self.access_token();
 
         for req in requests {
             let id = req.request_id().to_owned();
@@ -932,7 +945,7 @@ impl PanClient {
         let resp: Resp = self
             .http_client
             .get(format!("{base}/_matrix/client/v3/rooms/{room_id}/joined_members"))
-            .bearer_auth(&self.access_token)
+            .bearer_auth(self.access_token())
             .send()
             .await?
             .json()
@@ -1075,7 +1088,7 @@ impl PanClient {
     /// Dispatch a command received from the D-Bus layer.
     pub async fn handle_ui_command(&self, cmd: UiToDaemon) {
         let base = self.server_conf.homeserver.as_str().trim_end_matches('/');
-        let token = &self.access_token;
+        let token = &self.access_token();
 
         macro_rules! respond {
             ($mid:expr, $code:expr, $msg:expr) => {
@@ -1371,7 +1384,7 @@ impl PanClient {
     /// That case returns a clear, actionable error instead of a raw 401.
     async fn post_with_uia(&self, url: &str, mut body: Value) -> Result<Value> {
         let resp =
-            self.http_client.post(url).bearer_auth(&self.access_token).json(&body).send().await?;
+            self.http_client.post(url).bearer_auth(self.access_token()).json(&body).send().await?;
         if resp.status().as_u16() != 401 {
             let status = resp.status();
             let json: Value = resp.json().await.unwrap_or(Value::Null);
@@ -1414,7 +1427,7 @@ impl PanClient {
 
         body["auth"] = json!({ "type": "m.login.dummy", "session": session });
         let resp =
-            self.http_client.post(url).bearer_auth(&self.access_token).json(&body).send().await?;
+            self.http_client.post(url).bearer_auth(self.access_token()).json(&body).send().await?;
         let status = resp.status();
         let json: Value = resp.json().await.unwrap_or(Value::Null);
         if status.is_success() {
@@ -1436,7 +1449,7 @@ impl PanClient {
 
         if let Some(upload_keys_req) = &reqs.upload_keys_req {
             if let AnyOutgoingRequest::KeysUpload(r) = upload_keys_req.request() {
-                self.send_keys_upload(base, &self.access_token, r, upload_keys_req.request_id())
+                self.send_keys_upload(base, &self.access_token(), r, upload_keys_req.request_id())
                     .await?;
             }
         }
@@ -1453,7 +1466,7 @@ impl PanClient {
         let sig_body = serde_json::to_value(&reqs.upload_signatures_req.signed_keys)?;
         self.http_client
             .post(format!("{base}/_matrix/client/v3/keys/signatures/upload"))
-            .bearer_auth(&self.access_token)
+            .bearer_auth(self.access_token())
             .json(&sig_body)
             .send()
             .await
@@ -1475,7 +1488,7 @@ impl PanClient {
     /// the key constructor catches a wrong input before we attempt any decryption.
     async fn do_recover_identity(&self, key_input: &str) -> Result<()> {
         let base = self.server_conf.homeserver.as_str().trim_end_matches('/');
-        let token = &self.access_token;
+        let token = &self.access_token();
         let uid = &self.user_id;
 
         // 1. Find the default SSSS key ID.
@@ -1688,7 +1701,7 @@ impl PanClient {
     /// accepted (request becomes ready).
     pub async fn check_pending_requests(&self) {
         let base = self.server_conf.homeserver.as_str().trim_end_matches('/');
-        let token = &self.access_token;
+        let token = &self.access_token();
         let mut to_remove = Vec::new();
 
         for entry in self.pending_requests.iter() {
@@ -1955,7 +1968,7 @@ impl PanClient {
     async fn refresh_device_keys(&self, uid: &UserId) {
         let base = self.server_conf.homeserver.as_str().trim_end_matches('/');
         let (txn_id, query_req) = self.olm.query_keys_for_users([uid]);
-        if let Err(e) = self.send_keys_query(base, &self.access_token, &query_req, &txn_id).await {
+        if let Err(e) = self.send_keys_query(base, &self.access_token(), &query_req, &txn_id).await {
             warn!(%uid, "refresh_device_keys: {e}");
         }
     }

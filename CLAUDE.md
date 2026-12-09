@@ -162,7 +162,7 @@ Crypto state (Olm/Megolm sessions, device keys, verification state) is stored se
 
 ### Known limitations
 
-- One device per Matrix user. `pan_clients` is keyed by user ID, so a second device of the same account using the proxy (e.g. logged in upstream directly) is refused: `lookup_client` returns `Unavailable` and its sends/uploads get 503. Aliasing it to the first device's client would encrypt as the wrong device and let its logout purge the other device's session.
+- One device per Matrix user. `pan_clients` is keyed by user ID. In `create_client_for_token`, a new token for the *same* device (refresh, upstream re-login) swaps the client's access token and becomes the saved token. A token for a *different* device replaces the served device only if whoami rejects that device's token (stale; crypto store kept on `soft_logout`); otherwise it is refused (`Unavailable`, sends/uploads 503). Logging in through pantalaimon as a new device drops the previous device's saved token.
 
 - No independent sync loop — pantalaimon's OlmMachine is only updated when a client syncs through it. Verification requests from other clients won't be visible until the proxied client syncs.
 - panctl is not interactive (no REPL); each command is a separate invocation. `panctl watch` runs continuously and prints events (blocked sends, SAS invites) as they arrive, with the exact follow-up command to run — but there are still no OS notifications, so a terminal has to be watching it.
