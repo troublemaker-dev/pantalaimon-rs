@@ -142,6 +142,7 @@ pub async fn login(
                     return build_response(status, resp_headers, resp_bytes);
                 }
 
+                let user_id = lr.user_id.clone();
                 match PanClient::new(
                     lr.user_id,
                     lr.device_id,
@@ -159,7 +160,15 @@ pub async fn login(
                         client.clone().start_sync().await;
                         daemon.register_client(client);
                     }
-                    Err(e) => warn!("Failed to create PanClient: {e}"),
+                    Err(e) => {
+                        // The old device's saved session is already gone
+                        // and this device's is saved; stop serving the old
+                        // device so this one's next request retries the
+                        // client setup instead of being refused as a
+                        // second device.
+                        warn!("Failed to create PanClient: {e}");
+                        daemon.remove_client(&user_id);
+                    }
                 }
             }
             Err(e) => warn!("Could not parse login response: {e}"),

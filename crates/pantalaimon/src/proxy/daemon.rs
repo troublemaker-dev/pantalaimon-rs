@@ -285,13 +285,13 @@ impl ProxyDaemon {
         }
         {
             let mut h = self.token_history.entry(user_id.clone()).or_default();
-            let seq = match h.extra.iter().position(|(t, _)| t == token) {
-                Some(pos) => h.extra.remove(pos).map(|(_, seq)| seq).unwrap_or(0),
-                None => {
-                    h.next_seq += 1;
-                    h.next_seq
-                }
+            // Only a mapped extra token can become current. One that is not
+            // there was dropped by a re-login or a newer switch while the
+            // caller waited; taking it would roll the client back.
+            let Some(pos) = h.extra.iter().position(|(t, _)| t == token) else {
+                return;
             };
+            let seq = h.extra.remove(pos).map(|(_, seq)| seq).unwrap_or(0);
             if seq <= h.current_seq {
                 return;
             }
@@ -316,9 +316,15 @@ impl ProxyDaemon {
     async fn advance_if_current_dead(&self, client: &Arc<PanClient>, token: &str) {
         let lock = self.resolving.entry(token.to_owned()).or_default().clone();
         let guard = lock.lock().await;
-        if let Whoami::Rejected { .. } = self.whoami(&client.access_token()).await {
+        let checked = client.access_token();
+        if let Whoami::Rejected { .. } = self.whoami(&checked).await {
             let _user = self.lock_user(&client.user_id).await;
-            self.make_current(client, token).await;
+            // The whoami ran without the user lock; if the client's token
+            // changed meanwhile (re-login, another switch), the check is
+            // about a token that is no longer current.
+            if client.access_token() == checked {
+                self.make_current(client, token).await;
+            }
         }
         drop(guard);
         self.resolving.remove_if(token, |_, l| Arc::strong_count(l) <= 2);

@@ -1558,6 +1558,82 @@ async fn test_same_device_relogin_keeps_client() {
     assert_eq!(daemon.mapped_token_count("@alice:localhost"), 1);
 }
 
+/// A same-device re-login landing while a token advance is waiting on
+/// whoami must win: the advance was about the pre-login token.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_relogin_during_advance_keeps_login_token() {
+    let mock = MockServer::start().await;
+    mount_crypto_noise(&mock).await;
+    let (daemon, router, _dir) = make_daemon(&mock).await;
+    let router = do_login(router, &mock).await;
+    daemon.set_token_recheck_interval(Duration::ZERO);
+
+    mount_whoami_for(&mock, "syt_new", whoami_device("DEVICE1")).await;
+    mount_whoami_for(&mock, T1, whoami_device("DEVICE1")).await;
+    assert!(matches!(daemon.lookup_client("syt_new").await, ClientLookup::Found(_)));
+
+    mock.reset().await;
+    mount_crypto_noise(&mock).await;
+    mount_whoami_for(&mock, T1, token_rejected(true).set_delay(Duration::from_millis(500))).await;
+    Mock::given(method("POST"))
+        .and(path("/_matrix/client/v3/login"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "user_id": "@alice:localhost",
+            "device_id": "DEVICE1",
+            "access_token": "syt_relogin",
+        })))
+        .mount(&mock)
+        .await;
+
+    let (_, resp) = tokio::join!(daemon.lookup_client("syt_new"), async {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        router.oneshot(post("/_matrix/client/v3/login", "")).await.unwrap()
+    });
+    assert_eq!(resp.status(), 200);
+
+    let client = daemon.pan_clients.get("@alice:localhost").unwrap().clone();
+    assert_eq!(client.access_token(), "syt_relogin");
+    assert_eq!(saved_token(&daemon, "DEVICE1").await.as_deref(), Some("syt_relogin"));
+}
+
+/// If the client for a newly logged-in device can't be set up, the old
+/// device must not stay served (its saved session is already gone): the
+/// new device's next request retries the setup.
+#[tokio::test]
+async fn test_failed_new_device_login_does_not_keep_old_device() {
+    let mock = MockServer::start().await;
+    mount_crypto_noise(&mock).await;
+    let (daemon, router, dir) = make_daemon(&mock).await;
+    let router = do_login(router, &mock).await;
+
+    // Make DEVICE2's crypto store unopenable: a file where its dir goes.
+    let blocker = pantalaimon::client::crypto_store_dir(dir.path(), "@alice:localhost", "DEVICE2");
+    std::fs::create_dir_all(blocker.parent().unwrap()).unwrap();
+    std::fs::write(&blocker, b"").unwrap();
+
+    mock.reset().await;
+    mount_crypto_noise(&mock).await;
+    Mock::given(method("POST"))
+        .and(path("/_matrix/client/v3/login"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "user_id": "@alice:localhost",
+            "device_id": "DEVICE2",
+            "access_token": "syt_device2",
+        })))
+        .mount(&mock)
+        .await;
+    let resp = router.oneshot(post("/_matrix/client/v3/login", "")).await.unwrap();
+    assert_eq!(resp.status(), 200);
+    assert!(daemon.pan_clients.get("@alice:localhost").is_none());
+
+    std::fs::remove_file(&blocker).unwrap();
+    mount_whoami_for(&mock, "syt_device2", whoami_device("DEVICE2")).await;
+    let ClientLookup::Found(client) = daemon.lookup_client("syt_device2").await else {
+        panic!("new device should be served once its client can be set up");
+    };
+    assert_eq!(client.device_id, "DEVICE2");
+}
+
 /// Logging in through pantalaimon as a new device drops the previous
 /// device's saved token, so a restart restores the new one.
 #[tokio::test]
