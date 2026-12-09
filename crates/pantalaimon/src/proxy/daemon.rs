@@ -243,11 +243,25 @@ impl ProxyDaemon {
         let user_id = whoami.user_id;
         let device_id = whoami.device_id.unwrap_or_else(|| "UNKNOWN".to_owned());
 
-        // A PanClient for this user already exists (restored from DB at
-        // startup) under a different token: map this token to it too.
+        // A PanClient for this user already exists under a different token.
         if let Some(client) = self.pan_clients.get(&user_id).map(|r| r.clone()) {
-            self.token_to_user.insert(token.to_owned(), user_id);
-            return ClientLookup::Found(client);
+            // Same device (e.g. the token was refreshed): use that client.
+            if client.device_id == device_id {
+                self.token_to_user.insert(token.to_owned(), user_id);
+                return ClientLookup::Found(client);
+            }
+            // Another device of the same account. pantalaimon keeps one
+            // client per user, and that client's Olm identity belongs to
+            // its own device: encrypting with it would send as the wrong
+            // device, and a logout on this token would purge the other
+            // device's session. Refuse instead (sends and uploads get 503,
+            // never plaintext).
+            warn!(
+                %user_id, %device_id, existing_device_id = %client.device_id,
+                "Token belongs to a second device of a user pantalaimon already serves; \
+                 only one device per user is supported"
+            );
+            return ClientLookup::Unavailable;
         }
 
         // No PanClient yet — the user has a valid token but this daemon

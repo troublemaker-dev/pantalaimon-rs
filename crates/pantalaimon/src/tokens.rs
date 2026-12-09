@@ -22,7 +22,7 @@
 //! first, which moves every token back into the DB (see README).
 
 use std::{
-    sync::{Arc, Mutex},
+    sync::{Arc, Condvar, Mutex},
     time::{Duration, Instant},
 };
 
@@ -76,14 +76,16 @@ pub trait SecretStore: Send + Sync {
 /// rest of the process as the `keyring` crate's built-in setup does.
 pub struct OsKeyring {
     state: Mutex<StoreState>,
+    /// Signalled when an open finishes, for callers waiting on `Opening`.
+    opened: Condvar,
     open: fn() -> keyring_core::Result<Arc<CredentialStore>>,
 }
 
 enum StoreState {
     Unopened,
-    /// Another thread is opening the store. The mutex is not held while
-    /// opening, since that can block (D-Bus activation that never answers).
-    Opening,
+    /// A thread is opening the store. The mutex is not held while opening,
+    /// since that can block (D-Bus activation that never answers).
+    Opening { since: Instant },
     Open(Arc<CredentialStore>),
     Failed { at: Instant, error: String },
 }
@@ -92,31 +94,54 @@ pub static OS_KEYRING: OsKeyring = OsKeyring::new(open_platform_store);
 
 impl OsKeyring {
     const fn new(open: fn() -> keyring_core::Result<Arc<CredentialStore>>) -> Self {
-        Self { state: Mutex::new(StoreState::Unopened), open }
+        Self { state: Mutex::new(StoreState::Unopened), opened: Condvar::new(), open }
+    }
+
+    /// True while an open has been running for longer than
+    /// [`KEYRING_TIMEOUT`], i.e. it looks hung.
+    fn open_is_hung(&self) -> bool {
+        matches!(&*self.lock_state(), StoreState::Opening { since } if since.elapsed() >= KEYRING_TIMEOUT)
     }
 
     fn store(&self) -> Result<Arc<CredentialStore>> {
-        {
-            let mut state = self.lock_state();
+        let mut state = self.lock_state();
+        loop {
             match &*state {
                 StoreState::Open(store) => return Ok(store.clone()),
-                StoreState::Opening => bail!("OS keyring unavailable: still opening"),
+                // Someone else is opening: wait for them (several sessions
+                // resolve concurrently at startup), but not past the point
+                // where the open counts as hung.
+                StoreState::Opening { since } => {
+                    let waited = since.elapsed();
+                    if waited >= KEYRING_TIMEOUT {
+                        bail!(
+                            "OS keyring unavailable: opening it has not finished after {waited:.1?} \
+                             and looks hung; restart pantalaimon to try again"
+                        );
+                    }
+                    state = self
+                        .opened
+                        .wait_timeout(state, KEYRING_TIMEOUT - waited)
+                        .unwrap_or_else(|e| e.into_inner())
+                        .0;
+                }
                 StoreState::Failed { at, error } if at.elapsed() < STORE_RETRY_INTERVAL => {
                     bail!("OS keyring unavailable: {error}")
                 }
-                StoreState::Unopened | StoreState::Failed { .. } => {}
+                StoreState::Unopened | StoreState::Failed { .. } => break,
             }
-            *state = StoreState::Opening;
         }
+        *state = StoreState::Opening { since: Instant::now() };
+        drop(state);
 
-        // If this hangs, the state stays Opening and every other caller
-        // fails fast instead of queueing behind it. No new open is started
-        // while one is outstanding, so a hung open leaks one thread, not
-        // one per retry.
+        // If this hangs, the state stays Opening for the life of the
+        // process and callers report it as hung. No new open is started
+        // while one is outstanding, so a hung open leaks one thread rather
+        // than one per retry.
         let opened = (self.open)();
 
         let mut state = self.lock_state();
-        match opened {
+        let result = match opened {
             Ok(store) => {
                 *state = StoreState::Open(store.clone());
                 Ok(store)
@@ -124,9 +149,12 @@ impl OsKeyring {
             Err(e) => {
                 let error = e.to_string();
                 *state = StoreState::Failed { at: Instant::now(), error: error.clone() };
-                bail!("OS keyring unavailable: {error}")
+                Err(anyhow::anyhow!("OS keyring unavailable: {error}"))
             }
-        }
+        };
+        drop(state);
+        self.opened.notify_all();
+        result
     }
 
     fn lock_state(&self) -> std::sync::MutexGuard<'_, StoreState> {
@@ -184,6 +212,11 @@ impl SecretStore for OsKeyring {
 pub async fn check_os_keyring() {
     match run_blocking(|| OS_KEYRING.store().map(|_| ())).await {
         Ok(()) => info!("OS keyring available"),
+        Err(e) if OS_KEYRING.open_is_hung() => warn!(
+            "{e:#}. Opening the OS keyring is not responding, so keyring access is \
+             off until it does; access tokens are kept in pan.db meanwhile. Restart \
+             pantalaimon if it stays stuck."
+        ),
         Err(e) => warn!(
             "{e:#}. Access tokens will be kept in pan.db until the keyring can be \
              opened (retried every {}s); restart pantalaimon to move them into it.",
@@ -668,24 +701,70 @@ mod tests {
     }
 
     #[test]
-    fn os_keyring_fails_fast_while_store_open_hangs() {
-        // Opening blocks, like Secret Service D-Bus activation that never
-        // answers. Other callers must not queue behind it.
+    fn os_keyring_reports_hung_open_without_queueing() {
+        // Opening blocks well past KEYRING_TIMEOUT, like Secret Service
+        // D-Bus activation that never answers.
         fn open() -> keyring_core::Result<Arc<CredentialStore>> {
-            std::thread::sleep(Duration::from_millis(500));
+            std::thread::sleep(KEYRING_TIMEOUT * 3);
             Ok(keyring_core::mock::Store::new()?)
         }
         static KS: OsKeyring = OsKeyring::new(open);
 
         let opener = std::thread::spawn(|| KS.set("k", "v"));
-        std::thread::sleep(Duration::from_millis(50));
+        std::thread::sleep(Duration::from_millis(20));
 
+        // A caller during the open waits at most until it counts as hung.
         let started = Instant::now();
         let err = KS.set("k", "v").unwrap_err().to_string();
-        assert!(err.contains("still opening"), "{err}");
-        assert!(started.elapsed() < Duration::from_millis(100), "caller waited for the open");
+        assert!(err.contains("looks hung"), "{err}");
+        assert!(started.elapsed() < KEYRING_TIMEOUT + Duration::from_millis(100));
+        assert!(KS.open_is_hung());
 
+        // Once hung, later callers fail immediately.
+        let started = Instant::now();
+        assert!(KS.set("k", "v").is_err());
+        assert!(started.elapsed() < Duration::from_millis(20));
+
+        // If the open eventually finishes, the store is used.
         opener.join().unwrap().unwrap();
         KS.set("k", "v").unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_resolves_wait_for_store_open() {
+        use std::sync::OnceLock;
+
+        // One persistent mock store holding tokens from an earlier
+        // UseKeyring = True run; opening it is slow but finishes in time.
+        static SHARED: OnceLock<Arc<CredentialStore>> = OnceLock::new();
+        fn shared() -> Arc<CredentialStore> {
+            SHARED.get_or_init(|| keyring_core::mock::Store::new().unwrap()).clone()
+        }
+        fn open() -> keyring_core::Result<Arc<CredentialStore>> {
+            std::thread::sleep(KEYRING_TIMEOUT / 2);
+            Ok(shared())
+        }
+        static KS: OsKeyring = OsKeyring::new(open);
+
+        let (store, _dir) = make_store().await;
+        let devices: Vec<String> = (0..5).map(|i| format!("DEV{i}")).collect();
+        for d in &devices {
+            Entry::new_in_store(&shared(), SERVICE, &entry_key(U, d))
+                .unwrap()
+                .set_password(&format!("tok-{d}"))
+                .unwrap();
+            store.save_access_token(U, d, "").await.unwrap();
+        }
+
+        // UseKeyring switched off: every session migrates back to pan.db.
+        let results = futures_util::future::join_all(
+            devices.iter().map(|d| resolve(&store, &KS, false, U, d, "")),
+        )
+        .await;
+
+        for (d, got) in devices.iter().zip(results) {
+            assert_eq!(got, Some(format!("tok-{d}")), "session {d} was skipped");
+            assert_eq!(store.load_access_token(U, d).await.unwrap(), Some(format!("tok-{d}")));
+        }
     }
 }

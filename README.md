@@ -89,7 +89,7 @@ Place it at `~/.config/pantalaimon/pantalaimon.conf` or pass `-c /path/to/pantal
 
 pantalaimon saves each session's access token so it can restore the session after a restart.
 
-With `UseKeyring = True` the token goes into the OS keyring: Keychain on macOS, Credential Manager on Windows, and the Secret Service (GNOME Keyring, KWallet) on Linux. `pan.db` keeps only a placeholder row for the session. If the keyring is unavailable, pantalaimon logs a warning and stores the token in `pan.db` instead. That covers a headless Linux host with no Secret Service, and a keyring call that gets no answer within 10 seconds, such as a locked collection or a Keychain access prompt nobody responds to. A keyring that was not running at startup is retried every 30 seconds; restart pantalaimon to move tokens saved in the meantime into it.
+With `UseKeyring = True` the token goes into the OS keyring: Keychain on macOS, Credential Manager on Windows, and the Secret Service (GNOME Keyring, KWallet) on Linux. `pan.db` keeps only a placeholder row for the session. If the keyring is unavailable, pantalaimon logs a warning and stores the token in `pan.db` instead. That covers a headless Linux host with no Secret Service, and a keyring call that gets no answer within 10 seconds, such as a locked collection or a Keychain access prompt nobody responds to. A keyring that was not running at startup is retried every 30 seconds; restart pantalaimon to move tokens saved in the meantime into it. If opening the keyring itself never responds, keyring access stays off until pantalaimon is restarted.
 
 With `UseKeyring = False` the token is stored in plain text in `pan.db`, so protect the data directory accordingly.
 

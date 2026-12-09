@@ -1120,3 +1120,54 @@ async fn test_logout_as_first_request_leaves_no_saved_session() {
     assert!(daemon.store.load_access_token("@alice:localhost", "DEVICE1").await.unwrap().is_none());
     assert!(daemon.store.load_session_tokens("test").await.unwrap().is_empty());
 }
+
+/// A second device of a user who already has a PanClient (here DEVICE1,
+/// logged in through the proxy) must not be served by DEVICE1's client:
+/// its sends are refused, and its logout leaves DEVICE1's session alone.
+#[tokio::test]
+async fn test_second_device_of_same_user_not_aliased() {
+    let mock = MockServer::start().await;
+    mount_crypto_noise(&mock).await;
+    let (daemon, router, _dir) = make_daemon(&mock).await;
+    let router = do_login(router, &mock).await;
+
+    mount_whoami(
+        &mock,
+        ResponseTemplate::new(200)
+            .set_body_json(json!({"user_id": "@alice:localhost", "device_id": "DEVICE2"})),
+        // lookup, send and logout each check the token (no negative cache).
+        3,
+    )
+    .await;
+    Mock::given(method("PUT"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"event_id": "$x:h"})))
+        .expect(0)
+        .mount(&mock)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/_matrix/client/v3/logout"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+        .mount(&mock)
+        .await;
+
+    assert!(matches!(daemon.lookup_client("syt_device2").await, ClientLookup::Unavailable));
+
+    let resp = router.clone().oneshot(send_request("syt_device2")).await.unwrap();
+    assert_eq!(resp.status(), 503);
+
+    let req = Request::builder()
+        .method("POST")
+        .uri("/_matrix/client/v3/logout")
+        .header("Authorization", "Bearer syt_device2")
+        .body(Body::from("{}"))
+        .unwrap();
+    assert_eq!(router.oneshot(req).await.unwrap().status(), 200);
+
+    // DEVICE1 is still registered and still saved.
+    let client = daemon.resolve_client("syt_test_token").await.expect("DEVICE1 client");
+    assert_eq!(client.device_id, "DEVICE1");
+    assert_eq!(
+        daemon.store.load_access_token("@alice:localhost", "DEVICE1").await.unwrap().as_deref(),
+        Some("syt_test_token"),
+    );
+}
