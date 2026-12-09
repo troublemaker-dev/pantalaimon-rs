@@ -17,7 +17,7 @@ use crate::store::MediaInfo;
 use crate::{
     client::{crypto_store_dir, PanClient},
     error::AppError,
-    proxy::daemon::ProxyDaemon,
+    proxy::daemon::{ClientLookup, ProxyDaemon},
     tokens,
 };
 
@@ -439,7 +439,29 @@ pub async fn send_message(
 
     // Try to encrypt if we have a client for this token
     if let Some(tok) = token {
-        if let Some(client) = daemon.resolve_client(&tok).await {
+        let client = match daemon.lookup_client(&tok).await {
+            ClientLookup::Found(client) => Some(client),
+            // Invalid token: forward and let the homeserver reject it.
+            ClientLookup::NotAuthenticated => None,
+            // Valid-looking token but no client to encrypt with. Without one
+            // pantalaimon can't tell whether the room is encrypted, so refuse
+            // rather than risk sending plaintext into an encrypted room.
+            ClientLookup::Unavailable => {
+                warn!(%room_id, "No encryption session for this token, refusing to send");
+                return Ok(Response::builder()
+                    .status(StatusCode::SERVICE_UNAVAILABLE)
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "errcode": "M_UNKNOWN",
+                            "error": "pantalaimon could not set up encryption for this session; message not sent",
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap());
+            }
+        };
+        if let Some(client) = client {
             match serde_json::from_slice::<serde_json::Value>(&body_bytes) {
                 Ok(content) => {
                     match client.prepare_and_encrypt(&room_id, &event_type, content).await {

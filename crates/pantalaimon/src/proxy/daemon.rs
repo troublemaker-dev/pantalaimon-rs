@@ -52,7 +52,27 @@ pub struct ProxyDaemon {
 
     /// access_token → user_id reverse-lookup so we can find a client from
     /// an arbitrary Bearer token without scanning pan_clients linearly.
+    /// Only written once the user's PanClient is in `pan_clients`, so a hit
+    /// here always has a client behind it.
     token_to_user: DashMap<String, String>,
+
+    /// One lock per token whose client is being looked up or auto-created,
+    /// so concurrent first requests with the same token create one
+    /// PanClient, and later ones wait for it instead of proceeding without
+    /// encryption.
+    resolving: DashMap<String, Arc<tokio::sync::Mutex<()>>>,
+}
+
+/// Result of looking up the `PanClient` for an access token.
+pub enum ClientLookup {
+    Found(Arc<PanClient>),
+    /// The homeserver does not accept the token (or none was given). The
+    /// request can be forwarded; the homeserver will reject it.
+    NotAuthenticated,
+    /// The token may be valid but pantalaimon could not set up a client for
+    /// it (homeserver unreachable, crypto store failed to open). Requests
+    /// that need encryption must not be forwarded as plaintext.
+    Unavailable,
 }
 
 impl ProxyDaemon {
@@ -84,6 +104,7 @@ impl ProxyDaemon {
             ui_tx,
             pan_clients: DashMap::new(),
             token_to_user: DashMap::new(),
+            resolving: DashMap::new(),
         }))
     }
 
@@ -123,6 +144,21 @@ impl ProxyDaemon {
         self.token_to_user.contains_key(token)
     }
 
+    /// Find the `PanClient` that owns `token`, or `None`. See
+    /// [`lookup_client`](Self::lookup_client) for callers that must tell an
+    /// invalid token apart from a client that could not be set up.
+    pub async fn resolve_client(&self, token: &str) -> Option<Arc<PanClient>> {
+        match self.lookup_client(token).await {
+            ClientLookup::Found(client) => Some(client),
+            ClientLookup::NotAuthenticated | ClientLookup::Unavailable => None,
+        }
+    }
+
+    fn registered_client(&self, token: &str) -> Option<Arc<PanClient>> {
+        let user_id = self.token_to_user.get(token)?;
+        self.pan_clients.get(user_id.as_str()).map(|r| r.clone())
+    }
+
     /// Find the `PanClient` that owns `token`.
     ///
     /// Fast path: `token_to_user` cache hit → O(1) lookup.
@@ -131,13 +167,33 @@ impl ProxyDaemon {
     /// and ement resumed with its stored token without a fresh login), a
     /// PanClient is created on the fly and the session is persisted so the
     /// next restart finds it without needing whoami.
-    pub async fn resolve_client(&self, token: &str) -> Option<Arc<PanClient>> {
-        // Fast path
-        if let Some(user_id) = self.token_to_user.get(token) {
-            return self.pan_clients.get(user_id.as_str()).map(|r| r.clone());
+    ///
+    /// Concurrent slow-path lookups for the same token are serialised: the
+    /// first creates the client, the rest wait and then take the fast path.
+    pub async fn lookup_client(&self, token: &str) -> ClientLookup {
+        if let Some(client) = self.registered_client(token) {
+            return ClientLookup::Found(client);
         }
 
-        // Slow path: ask the homeserver who this token belongs to.
+        let lock = self.resolving.entry(token.to_owned()).or_default().clone();
+        let guard = lock.lock().await;
+
+        // Another request may have created the client while we waited.
+        let result = match self.registered_client(token) {
+            Some(client) => ClientLookup::Found(client),
+            None => self.create_client_for_token(token).await,
+        };
+
+        drop(guard);
+        // Drop the lock entry unless another request is waiting on it
+        // (one reference held here, one by the map).
+        self.resolving.remove_if(token, |_, l| Arc::strong_count(l) <= 2);
+        result
+    }
+
+    /// Slow path of [`lookup_client`](Self::lookup_client). Call only while
+    /// holding the token's `resolving` lock.
+    async fn create_client_for_token(&self, token: &str) -> ClientLookup {
         #[derive(Deserialize)]
         struct WhoamiResp {
             user_id: String,
@@ -145,30 +201,47 @@ impl ProxyDaemon {
         }
 
         let base = self.server_conf.homeserver.as_str().trim_end_matches('/');
-        let url = format!("{base}/_matrix/client/v3/whoami");
+        let url = format!("{base}/_matrix/client/v3/account/whoami");
 
-        let resp = self
+        let resp = match self
             .http_client
             .get(&url)
             .header("authorization", format!("Bearer {token}"))
             .send()
             .await
-            .ok()?;
+        {
+            Ok(resp) => resp,
+            Err(e) => {
+                warn!("whoami request failed: {e}");
+                return ClientLookup::Unavailable;
+            }
+        };
 
+        if resp.status() == reqwest::StatusCode::UNAUTHORIZED
+            || resp.status() == reqwest::StatusCode::FORBIDDEN
+        {
+            return ClientLookup::NotAuthenticated;
+        }
         if !resp.status().is_success() {
-            return None;
+            warn!(status = %resp.status(), "whoami failed");
+            return ClientLookup::Unavailable;
         }
 
-        let whoami: WhoamiResp = resp.json().await.ok()?;
+        let whoami: WhoamiResp = match resp.json().await {
+            Ok(w) => w,
+            Err(e) => {
+                warn!("Could not parse whoami response: {e}");
+                return ClientLookup::Unavailable;
+            }
+        };
         let user_id = whoami.user_id;
         let device_id = whoami.device_id.unwrap_or_else(|| "UNKNOWN".to_owned());
 
-        // Cache the token → user_id mapping for future requests.
-        self.token_to_user.insert(token.to_owned(), user_id.clone());
-
-        // If a PanClient already exists (restored from DB at startup), return it.
-        if let Some(client) = self.pan_clients.get(&user_id) {
-            return Some(client.clone());
+        // A PanClient for this user already exists (restored from DB at
+        // startup) under a different token: map this token to it too.
+        if let Some(client) = self.pan_clients.get(&user_id).map(|r| r.clone()) {
+            self.token_to_user.insert(token.to_owned(), user_id);
+            return ClientLookup::Found(client);
         }
 
         // No PanClient yet — the user has a valid token but this daemon
@@ -178,25 +251,9 @@ impl ProxyDaemon {
         // restart restores it properly without this whoami call.
         info!(%user_id, %device_id, "auto-creating PanClient for resumed session");
 
-        if let Err(e) = crate::tokens::save(
-            &self.store,
-            &crate::tokens::OS_KEYRING,
-            self.server_conf.use_keyring,
-            &user_id,
-            &device_id,
-            token,
-        )
-        .await
-        {
-            warn!(%user_id, "Failed to save access token: {e:#}");
-        }
-        if let Err(e) = self.store.save_server_user(&self.name, &user_id).await {
-            warn!(%user_id, "save_server_user: {e}");
-        }
-
-        match crate::client::PanClient::new(
+        let client = match crate::client::PanClient::new(
             user_id.clone(),
-            device_id,
+            device_id.clone(),
             token.to_owned(),
             self.server_conf.clone(),
             self.store.clone(),
@@ -206,17 +263,40 @@ impl ProxyDaemon {
         )
         .await
         {
-            Ok(client) => {
-                let client = Arc::new(client);
-                client.clone().start_sync().await;
-                self.register_client(client.clone());
-                Some(client)
-            }
+            Ok(client) => Arc::new(client),
             Err(e) => {
                 warn!(%user_id, "auto-create PanClient failed: {e}");
-                None
+                return ClientLookup::Unavailable;
             }
-        }
+        };
+        client.clone().start_sync().await;
+        self.register_client(client.clone());
+
+        // Persist in the background: a keyring write can take up to its
+        // timeout, and nothing about serving this session depends on it.
+        let store = self.store.clone();
+        let server_name = self.name.clone();
+        let use_keyring = self.server_conf.use_keyring;
+        let token = token.to_owned();
+        tokio::spawn(async move {
+            if let Err(e) = crate::tokens::save(
+                &store,
+                &crate::tokens::OS_KEYRING,
+                use_keyring,
+                &user_id,
+                &device_id,
+                &token,
+            )
+            .await
+            {
+                warn!(%user_id, "Failed to save access token: {e:#}");
+            }
+            if let Err(e) = store.save_server_user(&server_name, &user_id).await {
+                warn!(%user_id, "save_server_user: {e}");
+            }
+        });
+
+        ClientLookup::Found(client)
     }
 
     // -----------------------------------------------------------------------

@@ -3,12 +3,15 @@
 // Each test spins up a `wiremock::MockServer` to stand in for the homeserver
 // and drives the axum router via `tower::ServiceExt::oneshot`.
 
-use std::{net::{IpAddr, Ipv4Addr}, sync::Arc};
+use std::{net::{IpAddr, Ipv4Addr}, sync::Arc, time::Duration};
 
 use axum::{body::{to_bytes, Body}, http::Request};
 use pantalaimon::{
     config::ServerConfig,
-    proxy::{build_router, daemon::ProxyDaemon},
+    proxy::{
+        build_router,
+        daemon::{ClientLookup, ProxyDaemon},
+    },
     store::PanStore,
 };
 use serde_json::{json, Value};
@@ -49,6 +52,40 @@ async fn make_router(mock: &MockServer) -> (axum::Router, Arc<PanStore>, TempDir
             .await
             .unwrap();
     (build_router(daemon), store, dir)
+}
+
+/// Like `make_router`, but also returns the daemon for direct calls.
+async fn make_daemon(mock: &MockServer) -> (Arc<ProxyDaemon>, axum::Router, TempDir) {
+    let dir = TempDir::new().unwrap();
+    let store = Arc::new(PanStore::new(dir.path()).await.unwrap());
+    let daemon = ProxyDaemon::new(server_conf(&mock.uri()), store, dir.path().to_path_buf(), None)
+        .await
+        .unwrap();
+    (daemon.clone(), build_router(daemon), dir)
+}
+
+async fn mount_whoami(mock: &MockServer, response: ResponseTemplate, expected_calls: u64) {
+    Mock::given(method("GET"))
+        .and(path("/_matrix/client/v3/account/whoami"))
+        .respond_with(response)
+        .expect(expected_calls)
+        .mount(mock)
+        .await;
+}
+
+fn whoami_ok() -> ResponseTemplate {
+    ResponseTemplate::new(200)
+        .set_body_json(json!({"user_id": "@alice:localhost", "device_id": "DEVICE1"}))
+}
+
+fn send_request(token: &str) -> Request<Body> {
+    Request::builder()
+        .method("PUT")
+        .uri("/_matrix/client/v3/rooms/testroom/send/m.room.message/txn1")
+        .header("Authorization", format!("Bearer {token}"))
+        .header("content-type", "application/json")
+        .body(Body::from(json!({"msgtype": "m.text", "body": "secret"}).to_string()))
+        .unwrap()
 }
 
 /// Mount permissive mocks for OlmMachine background requests (key upload/query).
@@ -906,4 +943,85 @@ async fn test_search_all_route_variants_intercepted() {
         mock.received_requests().await.unwrap().is_empty(),
         "search routes must not reach the homeserver when search is disabled"
     );
+}
+
+// ─── Resumed sessions (token not seen at login) ───────────────────────────────
+
+/// A client that resumes with a stored token, without logging in through
+/// pantalaimon, gets a PanClient auto-created via the spec whoami endpoint.
+#[tokio::test]
+async fn test_resumed_session_auto_creates_client() {
+    let mock = MockServer::start().await;
+    mount_crypto_noise(&mock).await;
+    mount_whoami(&mock, whoami_ok(), 1).await;
+
+    let (daemon, _router, _dir) = make_daemon(&mock).await;
+    match daemon.lookup_client("syt_resumed").await {
+        ClientLookup::Found(client) => assert_eq!(client.user_id, "@alice:localhost"),
+        _ => panic!("expected a client for a valid resumed token"),
+    }
+    // Second lookup takes the fast path (whoami expected exactly once).
+    assert!(daemon.resolve_client("syt_resumed").await.is_some());
+}
+
+/// Concurrent first requests with the same token create exactly one
+/// PanClient; the second waits for the first instead of seeing no client.
+#[tokio::test]
+async fn test_concurrent_first_lookups_create_one_client() {
+    let mock = MockServer::start().await;
+    mount_crypto_noise(&mock).await;
+    mount_whoami(&mock, whoami_ok().set_delay(Duration::from_millis(200)), 1).await;
+
+    let (daemon, _router, _dir) = make_daemon(&mock).await;
+    let (a, b) = tokio::join!(
+        daemon.lookup_client("syt_resumed"),
+        daemon.lookup_client("syt_resumed"),
+    );
+    match (a, b) {
+        (ClientLookup::Found(a), ClientLookup::Found(b)) => assert!(Arc::ptr_eq(&a, &b)),
+        _ => panic!("both lookups should find the same client"),
+    }
+}
+
+/// If whoami fails for a reason other than a rejected token, there is no
+/// client to encrypt with: the send is refused, not forwarded as plaintext.
+#[tokio::test]
+async fn test_send_fails_closed_when_client_unavailable() {
+    let mock = MockServer::start().await;
+    mount_whoami(&mock, ResponseTemplate::new(502), 1).await;
+    Mock::given(method("PUT"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"event_id": "$leak:h"})))
+        .expect(0)
+        .mount(&mock)
+        .await;
+
+    let (_daemon, router, _dir) = make_daemon(&mock).await;
+    let resp = router.oneshot(send_request("syt_resumed")).await.unwrap();
+    assert_eq!(resp.status(), 503);
+}
+
+/// A token the homeserver rejects is forwarded unchanged so the client sees
+/// the homeserver's own 401 (and can re-authenticate).
+#[tokio::test]
+async fn test_send_with_rejected_token_forwarded() {
+    let mock = MockServer::start().await;
+    mount_whoami(
+        &mock,
+        ResponseTemplate::new(401).set_body_json(json!({"errcode": "M_UNKNOWN_TOKEN"})),
+        1,
+    )
+    .await;
+    Mock::given(method("PUT"))
+        .and(path("/_matrix/client/v3/rooms/testroom/send/m.room.message/txn1"))
+        .respond_with(
+            ResponseTemplate::new(401).set_body_json(json!({"errcode": "M_UNKNOWN_TOKEN"})),
+        )
+        .expect(1)
+        .mount(&mock)
+        .await;
+
+    let (_daemon, router, _dir) = make_daemon(&mock).await;
+    let resp = router.oneshot(send_request("syt_bad")).await.unwrap();
+    assert_eq!(resp.status(), 401);
+    assert_eq!(body_json(resp).await["errcode"], "M_UNKNOWN_TOKEN");
 }
