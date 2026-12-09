@@ -212,16 +212,25 @@ pub async fn logout(
 
     if status.is_success() {
         if let Some(client) = client {
-            if let Some(tok) = &token {
-                daemon.settle_token(tok).await;
+            // The device is gone upstream now. Finish the cleanup in its own
+            // task so a client disconnect can't leave it half done (a saved
+            // dead session would be restored at the next start).
+            let daemon = daemon.clone();
+            let task = tokio::spawn(async move {
+                if let Some(tok) = &token {
+                    daemon.settle_token(tok).await;
+                }
+                let _user = daemon.lock_user(&client.user_id).await;
+                // Only if it is still the served client: a login of another
+                // device may have replaced it since it was resolved.
+                if daemon.is_registered(&client) {
+                    daemon.remove_client(&client.user_id);
+                }
+                daemon.purge_session(&client.user_id, &client.device_id, true).await;
+            });
+            if let Err(e) = task.await {
+                warn!("Logout cleanup task failed: {e}");
             }
-            let _user = daemon.lock_user(&client.user_id).await;
-            // Only if it is still the served client: a login of another
-            // device may have replaced it since it was resolved.
-            if daemon.is_registered(&client) {
-                daemon.remove_client(&client.user_id);
-            }
-            daemon.purge_session(&client.user_id, &client.device_id, true).await;
         }
     }
 
@@ -251,12 +260,19 @@ pub async fn logout_all(
 
     if status.is_success() {
         if let Some(user_id) = user_id {
-            if let Some(tok) = &token {
-                daemon.settle_token(tok).await;
+            // As in `logout`: don't let a disconnect stop this halfway.
+            let daemon = daemon.clone();
+            let task = tokio::spawn(async move {
+                if let Some(tok) = &token {
+                    daemon.settle_token(tok).await;
+                }
+                let _user = daemon.lock_user(&user_id).await;
+                daemon.remove_client(&user_id);
+                daemon.purge_other_sessions(&user_id, None, true).await;
+            });
+            if let Err(e) = task.await {
+                warn!("Logout cleanup task failed: {e}");
             }
-            let _user = daemon.lock_user(&user_id).await;
-            daemon.remove_client(&user_id);
-            daemon.purge_other_sessions(&user_id, None, true).await;
         }
     }
 

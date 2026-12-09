@@ -157,6 +157,36 @@ pub enum ClientLookup {
     Unavailable { user_id: Option<String> },
 }
 
+/// A token's entry in `ProxyDaemon::resolving`, removed again when this is
+/// dropped, unless another request still holds it. Dropping also happens
+/// when the request's future is cancelled (client disconnect), so
+/// abandoned lookups (including ones with made-up tokens) don't pile up.
+/// Declare the lock guard after this, so it is released first.
+struct ResolvingEntry<'a> {
+    map: &'a DashMap<String, Arc<tokio::sync::Mutex<()>>>,
+    token: &'a str,
+    lock: Option<Arc<tokio::sync::Mutex<()>>>,
+}
+
+impl<'a> ResolvingEntry<'a> {
+    fn new(map: &'a DashMap<String, Arc<tokio::sync::Mutex<()>>>, token: &'a str) -> Self {
+        let lock = map.entry(token.to_owned()).or_default().clone();
+        Self { map, token, lock: Some(lock) }
+    }
+
+    fn lock(&self) -> &tokio::sync::Mutex<()> {
+        self.lock.as_ref().expect("lock present until drop")
+    }
+}
+
+impl Drop for ResolvingEntry<'_> {
+    fn drop(&mut self) {
+        self.lock = None;
+        // Only the map's own reference left: nobody else is waiting.
+        self.map.remove_if(self.token, |_, l| Arc::strong_count(l) <= 1);
+    }
+}
+
 /// Outcome of `GET /account/whoami` for one token.
 enum Whoami {
     Valid { user_id: String, device_id: String },
@@ -341,8 +371,8 @@ impl ProxyDaemon {
     /// The device is using `token`, newer than the client's own. If the
     /// client's token has died, move the client to `token`.
     async fn advance_if_current_dead(&self, client: &Arc<PanClient>, token: &str) {
-        let lock = self.resolving.entry(token.to_owned()).or_default().clone();
-        let guard = lock.lock().await;
+        let entry = ResolvingEntry::new(&self.resolving, token);
+        let _guard = entry.lock().lock().await;
         let checked = client.access_token();
         if let Whoami::Rejected { .. } = self.whoami(&checked).await {
             let _user = self.lock_user(&client.user_id).await;
@@ -353,8 +383,6 @@ impl ProxyDaemon {
                 self.make_current(client, token).await;
             }
         }
-        drop(guard);
-        self.resolving.remove_if(token, |_, l| Arc::strong_count(l) <= 2);
     }
 
     /// Drop a registered `PanClient` (e.g. on logout) — removes its
@@ -550,20 +578,21 @@ impl ProxyDaemon {
             }
         }
 
-        let lock = self.resolving.entry(token.to_owned()).or_default().clone();
-        let guard = lock.lock().await;
+        let entry = ResolvingEntry::new(&self.resolving, token);
+        let _guard = entry.lock().lock().await;
 
         // Another request may have created the client while we waited.
-        let result = match self.registered_client(token) {
+        match self.registered_client(token) {
             Some(client) => ClientLookup::Found(client),
             None => self.create_client_for_token(token).await,
-        };
+        }
+    }
 
-        drop(guard);
-        // Drop the lock entry unless another request is waiting on it
-        // (one reference held here, one by the map).
-        self.resolving.remove_if(token, |_, l| Arc::strong_count(l) <= 2);
-        result
+    /// Number of tokens with a lookup in progress. For tests.
+    #[doc(hidden)]
+    #[allow(dead_code)] // used by integration tests, not the binary
+    pub fn resolving_len(&self) -> usize {
+        self.resolving.len()
     }
 
     /// Wait until no lookup for `token` is in progress, including the

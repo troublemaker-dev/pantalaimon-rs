@@ -325,26 +325,31 @@ where
 
     let state = Arc::new(AtomicU8::new(RUNNING));
     let task_state = state.clone();
-    let task = spawn_blocking(move || {
-        let result = f();
-        // The slot is freed only when the thread is, so hung calls keep
-        // holding theirs.
-        drop(permit);
-        if task_state.swap(DONE, Ordering::AcqRel) == ABANDONED {
-            gate.hung.fetch_sub(1, Ordering::AcqRel);
+    /// Runs when the blocking call ends, by return or by panic: frees the
+    /// slot (only now, so hung calls keep holding theirs) and, if the async
+    /// side gave up on the call, takes it off the hung count.
+    struct FinishOnDrop {
+        state: Arc<AtomicU8>,
+        gate: &'static CallGate,
+        _permit: tokio::sync::SemaphorePermit<'static>,
+    }
+    impl Drop for FinishOnDrop {
+        fn drop(&mut self) {
+            if self.state.swap(DONE, Ordering::AcqRel) == ABANDONED {
+                self.gate.hung.fetch_sub(1, Ordering::AcqRel);
+            }
         }
-        result
+    }
+
+    let finish = FinishOnDrop { state: task_state, gate, _permit: permit };
+    let task = spawn_blocking(move || {
+        let _finish = finish;
+        f()
     });
 
     let _abandon = AbandonOnDrop { state: state.clone(), gate };
     match tokio::time::timeout_at(deadline, task).await {
-        Ok(joined) => {
-            // The thread is gone either way. If `f` panicked it never
-            // reached its own DONE swap; without this the guard would count
-            // it as hung forever and every later call would fail fast.
-            state.store(DONE, Ordering::Release);
-            joined.context("keyring task panicked")?
-        }
+        Ok(joined) => joined.context("keyring task panicked")?,
         Err(_) => bail!(
             "keyring did not respond within {KEYRING_TIMEOUT:?} (locked, or waiting on an unlock prompt?)"
         ),
@@ -541,6 +546,8 @@ mod tests {
         calls: AtomicUsize,
         /// Panic in the next call, like a buggy keyring backend.
         panic_next: std::sync::atomic::AtomicBool,
+        /// Panic in the next call once its hang is over.
+        panic_after_hang: std::sync::atomic::AtomicBool,
         gate: CallGate,
     }
 
@@ -568,6 +575,9 @@ mod tests {
             }
             if let Some(hang) = self.hang {
                 std::thread::sleep(hang);
+                if self.panic_after_hang.swap(false, Ordering::SeqCst) {
+                    panic!("keyring backend panicked after hanging");
+                }
             }
             if self.fail {
                 anyhow::bail!("no keyring available");
@@ -827,6 +837,23 @@ mod tests {
         save(&store, ks, true, U, D, "second").await.unwrap();
         assert_eq!(ks.entry(U, D).as_deref(), Some("second"));
         assert_eq!(db_token(&store).await.as_deref(), Some(""));
+    }
+
+    /// A call that times out and then panics must still leave the hung
+    /// count, or every later call would fail fast until restart.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn hung_call_that_panics_reopens_gate() {
+        let (store, _dir) = make_store().await;
+        let ks: &'static FakeKeyring = Box::leak(Box::new(FakeKeyring {
+            hang: Some(KEYRING_TIMEOUT * 2),
+            ..Default::default()
+        }));
+        ks.panic_after_hang.store(true, Ordering::SeqCst);
+        save(&store, ks, true, U, D, "first").await.unwrap();
+        assert_eq!(ks.gate.hung.load(Ordering::SeqCst), 1);
+
+        tokio::time::sleep(KEYRING_TIMEOUT * 2).await;
+        assert_eq!(ks.gate.hung.load(Ordering::SeqCst), 0);
     }
 
     /// A caller that stops waiting before the timeout (its future dropped,

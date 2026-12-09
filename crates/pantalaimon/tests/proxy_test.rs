@@ -1577,6 +1577,22 @@ async fn test_logout_racing_auto_create_stays_logged_out() {
     assert!(!crypto_dir.exists());
 }
 
+/// A lookup abandoned mid-whoami (client hung up) must not leave its
+/// per-token lock entry behind: any caller can send made-up tokens.
+#[tokio::test]
+async fn test_cancelled_lookup_leaves_no_resolving_entry() {
+    let mock = MockServer::start().await;
+    let (daemon, _router, _dir) = make_daemon(&mock).await;
+    mount_whoami(&mock, whoami_ok().set_delay(Duration::from_millis(500)), 5).await;
+
+    for i in 0..5 {
+        let token = format!("syt_random{i}");
+        let r = tokio::time::timeout(Duration::from_millis(50), daemon.lookup_client(&token)).await;
+        assert!(r.is_err(), "lookup should still be waiting on whoami");
+    }
+    assert_eq!(daemon.resolving_len(), 0);
+}
+
 /// A legacy multi-device user whose newest device's token can't be read
 /// (keyring down) gets nothing restored, rather than the older device.
 #[tokio::test]
