@@ -100,6 +100,7 @@ pub async fn login(
         match serde_json::from_slice::<LoginResponse>(&resp_bytes) {
             Ok(lr) => {
                 info!(user_id = %lr.user_id, device_id = %lr.device_id, "Login captured");
+                let _user = daemon.lock_user(&lr.user_id).await;
 
                 // pantalaimon serves one device per user, and this login
                 // replaces whichever device it served before. Drop the old
@@ -179,6 +180,7 @@ pub async fn logout(
             if let Some(tok) = &token {
                 daemon.settle_token(tok).await;
             }
+            let _user = daemon.lock_user(&client.user_id).await;
             daemon.remove_client(&client.user_id);
             daemon.purge_session(&client.user_id, &client.device_id, true).await;
         }
@@ -213,6 +215,7 @@ pub async fn logout_all(
             if let Some(tok) = &token {
                 daemon.settle_token(tok).await;
             }
+            let _user = daemon.lock_user(&user_id).await;
             daemon.remove_client(&user_id);
             daemon.purge_other_sessions(&user_id, None, true).await;
         }

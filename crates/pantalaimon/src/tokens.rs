@@ -22,13 +22,16 @@
 //! first, which moves every token back into the DB (see README).
 
 use std::{
-    sync::{Arc, Condvar, Mutex},
+    sync::{
+        atomic::{AtomicU8, AtomicUsize, Ordering},
+        Arc, Condvar, Mutex,
+    },
     time::{Duration, Instant},
 };
 
 use anyhow::{bail, Context, Result};
 use keyring_core::{CredentialStore, Entry};
-use tokio::task::spawn_blocking;
+use tokio::{sync::Semaphore, task::spawn_blocking};
 use tracing::{debug, info, warn};
 
 use crate::store::PanStore;
@@ -55,6 +58,38 @@ const STORE_RETRY_INTERVAL: Duration = if cfg!(test) {
     Duration::from_secs(30)
 };
 
+/// Most keyring calls allowed on the blocking pool at once, per store.
+const MAX_KEYRING_CALLS: usize = 2;
+
+/// Limits how many blocking threads one secret store can tie up.
+///
+/// A timed-out keyring call cannot be cancelled: its thread stays blocked
+/// until the keyring answers, which may be never. Without a limit, every
+/// later call (each login, auto-create and token rotation) would leak one
+/// more thread from the blocking pool that `PanStore` and `tokio::fs` share,
+/// until database calls stopped running. So:
+/// - at most [`MAX_KEYRING_CALLS`] calls run at once; others wait for a slot
+///   within the same [`KEYRING_TIMEOUT`];
+/// - while any timed-out call is still blocked, new calls fail at once (and
+///   take the pan.db fallback) instead of starting another thread.
+pub struct CallGate {
+    slots: Semaphore,
+    /// Timed-out calls whose thread has not returned yet.
+    hung: AtomicUsize,
+}
+
+impl CallGate {
+    pub const fn new() -> Self {
+        Self { slots: Semaphore::const_new(MAX_KEYRING_CALLS), hung: AtomicUsize::new(0) }
+    }
+}
+
+impl Default for CallGate {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// A place to keep secrets outside pan.db. The real implementation is
 /// [`OsKeyring`]; tests substitute an in-memory one.
 ///
@@ -67,6 +102,8 @@ pub trait SecretStore: Send + Sync {
     fn get(&self, key: &str) -> Result<Option<String>>;
     /// Deleting a missing entry is not an error.
     fn delete(&self, key: &str) -> Result<()>;
+    /// The gate every call to this store goes through.
+    fn gate(&self) -> &CallGate;
 }
 
 /// The platform credential store, via `keyring-core`.
@@ -79,6 +116,7 @@ pub struct OsKeyring {
     /// Signalled when an open finishes, for callers waiting on `Opening`.
     opened: Condvar,
     open: fn() -> keyring_core::Result<Arc<CredentialStore>>,
+    gate: CallGate,
 }
 
 enum StoreState {
@@ -94,7 +132,12 @@ pub static OS_KEYRING: OsKeyring = OsKeyring::new(open_platform_store);
 
 impl OsKeyring {
     const fn new(open: fn() -> keyring_core::Result<Arc<CredentialStore>>) -> Self {
-        Self { state: Mutex::new(StoreState::Unopened), opened: Condvar::new(), open }
+        Self {
+            state: Mutex::new(StoreState::Unopened),
+            opened: Condvar::new(),
+            open,
+            gate: CallGate::new(),
+        }
     }
 
     /// True while an open has been running for longer than
@@ -205,12 +248,16 @@ impl SecretStore for OsKeyring {
             Err(e) => Err(e.into()),
         }
     }
+
+    fn gate(&self) -> &CallGate {
+        &self.gate
+    }
 }
 
 /// Open the OS keyring once at startup, so a missing or locked keyring is
 /// reported in one clear line instead of only per session.
 pub async fn check_os_keyring() {
-    match run_blocking(|| OS_KEYRING.store().map(|_| ())).await {
+    match run_blocking(&OS_KEYRING.gate, || OS_KEYRING.store().map(|_| ())).await {
         Ok(()) => info!("OS keyring available"),
         Err(e) if OS_KEYRING.open_is_hung() => warn!(
             "{e:#}. Opening the OS keyring is not responding, so keyring access is \
@@ -229,31 +276,67 @@ fn entry_key(user_id: &str, device_id: &str) -> String {
     format!("{user_id}:{device_id}")
 }
 
-/// Run a blocking keyring call on the blocking pool, giving up after
-/// [`KEYRING_TIMEOUT`].
-async fn run_blocking<T, F>(f: F) -> Result<T>
+/// Run a blocking keyring call on the blocking pool through `gate`, giving
+/// up after [`KEYRING_TIMEOUT`] (waiting for a slot included).
+async fn run_blocking<T, F>(gate: &'static CallGate, f: F) -> Result<T>
 where
     T: Send + 'static,
     F: FnOnce() -> Result<T> + Send + 'static,
 {
-    match tokio::time::timeout(KEYRING_TIMEOUT, spawn_blocking(f)).await {
+    const RUNNING: u8 = 0;
+    const DONE: u8 = 1;
+    const ABANDONED: u8 = 2;
+
+    if gate.hung.load(Ordering::Acquire) > 0 {
+        bail!("an earlier keyring call is still not responding (locked, or waiting on an unlock prompt?)");
+    }
+    let deadline = tokio::time::Instant::now() + KEYRING_TIMEOUT;
+    let Ok(permit) = tokio::time::timeout_at(deadline, gate.slots.acquire()).await else {
+        bail!("keyring busy: no free slot within {KEYRING_TIMEOUT:?}");
+    };
+    let permit = permit.context("keyring gate closed")?;
+
+    let state = Arc::new(AtomicU8::new(RUNNING));
+    let task_state = state.clone();
+    let task = spawn_blocking(move || {
+        let result = f();
+        // The slot is freed only when the thread is, so hung calls keep
+        // holding theirs.
+        drop(permit);
+        if task_state.swap(DONE, Ordering::AcqRel) == ABANDONED {
+            gate.hung.fetch_sub(1, Ordering::AcqRel);
+        }
+        result
+    });
+
+    match tokio::time::timeout_at(deadline, task).await {
         Ok(joined) => joined.context("keyring task panicked")?,
-        Err(_) => bail!(
-            "keyring did not respond within {KEYRING_TIMEOUT:?} (locked, or waiting on an unlock prompt?)"
-        ),
+        Err(_) => {
+            gate.hung.fetch_add(1, Ordering::AcqRel);
+            if state
+                .compare_exchange(RUNNING, ABANDONED, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+            {
+                // Finished just now; it will not decrement.
+                gate.hung.fetch_sub(1, Ordering::AcqRel);
+            }
+            bail!(
+                "keyring did not respond within {KEYRING_TIMEOUT:?} (locked, or waiting on an unlock prompt?)"
+            )
+        }
     }
 }
 
 async fn ks_set(ks: &'static dyn SecretStore, key: String, secret: String) -> Result<()> {
-    run_blocking(move || ks.set(&key, &secret)).await
+    run_blocking(ks.gate(), move || ks.set(&key, &secret)).await
 }
 
 async fn ks_get(ks: &'static dyn SecretStore, key: String) -> Result<Option<String>> {
-    run_blocking(move || ks.get(&key)).await
+    run_blocking(ks.gate(), move || ks.get(&key)).await
 }
 
 async fn ks_delete(ks: &'static dyn SecretStore, key: String) -> Result<()> {
-    run_blocking(move || ks.delete(&key)).await
+    run_blocking(ks.gate(), move || ks.delete(&key)).await
 }
 
 /// Persist a newly issued access token for `(user_id, device_id)`.
@@ -430,6 +513,9 @@ mod tests {
         fail: bool,
         /// Block every call this long, like an unanswered unlock prompt.
         hang: Option<Duration>,
+        /// Calls that reached the store (i.e. got a blocking thread).
+        calls: AtomicUsize,
+        gate: CallGate,
     }
 
     impl FakeKeyring {
@@ -450,6 +536,7 @@ mod tests {
         }
 
         fn check(&self) -> Result<()> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
             if let Some(hang) = self.hang {
                 std::thread::sleep(hang);
             }
@@ -476,6 +563,10 @@ mod tests {
             self.check()?;
             self.entries.lock().unwrap().remove(key);
             Ok(())
+        }
+
+        fn gate(&self) -> &CallGate {
+            &self.gate
         }
     }
 
@@ -656,6 +747,41 @@ mod tests {
         let got = resolve(&store, ks, true, U, D, "tok").await;
         assert_eq!(got.as_deref(), Some("tok"));
         assert_eq!(db_token(&store).await.as_deref(), Some("tok"));
+    }
+
+    /// A keyring that hangs on every call must not take one blocking thread
+    /// per call: after the first timeout, calls fail fast (pan.db fallback)
+    /// until the hung thread returns, then go through again.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn hung_keyring_calls_do_not_leak_threads() {
+        let (store, _dir) = make_store().await;
+        let ks = FakeKeyring::leak_hanging();
+        let store = &store;
+
+        let saves = (0..20).map(|i| async move {
+            let device = format!("DEV{i}");
+            save(store, ks, true, U, &device, "tok").await.unwrap();
+        });
+        futures_util::future::join_all(saves).await;
+        // One more round after the first calls timed out: all fail fast.
+        let started = Instant::now();
+        for i in 0..20 {
+            save(store, ks, true, U, &format!("LATE{i}"), "tok").await.unwrap();
+        }
+        assert!(started.elapsed() < KEYRING_TIMEOUT, "calls did not fail fast");
+        assert!(ks.calls.load(Ordering::SeqCst) <= MAX_KEYRING_CALLS);
+        // Every token fell back to pan.db.
+        for i in 0..20 {
+            let t = store.load_access_token(U, &format!("DEV{i}")).await.unwrap();
+            assert_eq!(t.as_deref(), Some("tok"));
+        }
+
+        // Once the hung threads return, the gate reopens.
+        tokio::time::sleep(KEYRING_TIMEOUT * 3).await;
+        assert_eq!(ks.gate.hung.load(Ordering::SeqCst), 0);
+        let before = ks.calls.load(Ordering::SeqCst);
+        save(store, ks, true, U, "AFTER", "tok").await.unwrap();
+        assert_eq!(ks.calls.load(Ordering::SeqCst), before + 1);
     }
 
     #[tokio::test]
