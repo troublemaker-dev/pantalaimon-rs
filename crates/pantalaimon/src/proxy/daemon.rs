@@ -1,6 +1,10 @@
 use std::{
+    collections::VecDeque,
     path::PathBuf,
-    sync::Arc,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
     time::{Duration, Instant},
 };
 
@@ -71,7 +75,40 @@ pub struct ProxyDaemon {
     /// through pantalaimon, and keeps the refusal warning to once per
     /// [`REFUSAL_TTL`]. Cleared for a user whenever their client changes.
     refused: DashMap<String, (Instant, String)>,
+
+    /// user_id → tokens the served device presented besides the client's
+    /// own. See [`TokenHistory`].
+    token_history: DashMap<String, TokenHistory>,
+
+    /// Minimum time between checks of whether a client's own token has
+    /// died while its device uses a newer one. Milliseconds; adjustable for
+    /// tests via [`set_token_recheck_interval`](Self::set_token_recheck_interval).
+    token_recheck_ms: AtomicU64,
 }
+
+/// Extra tokens of one served device, in the order pantalaimon first saw
+/// them. Under refresh tokens the device moves to a new token while the
+/// old one stays valid for a while, so the client keeps its token until
+/// that one dies, then moves to the newest extra. Ordering is what stops
+/// a late request with an older token from moving it back.
+#[derive(Default)]
+struct TokenHistory {
+    next_seq: u64,
+    /// Sequence number of the client's current token (0 = the token it was
+    /// created or restored with).
+    current_seq: u64,
+    /// Mapped tokens other than the current one, oldest first, at most
+    /// [`MAX_EXTRA_TOKENS`].
+    extra: VecDeque<(String, u64)>,
+    last_check: Option<Instant>,
+}
+
+/// Extra tokens kept mapped per user. Older ones are unmapped; if one shows
+/// up again it goes through whoami like any unknown token.
+const MAX_EXTRA_TOKENS: usize = 3;
+
+/// Default for `token_recheck_ms`.
+const TOKEN_RECHECK: Duration = Duration::from_secs(30);
 
 /// How long a second-device refusal is remembered.
 const REFUSAL_TTL: Duration = Duration::from_secs(30);
@@ -135,6 +172,8 @@ impl ProxyDaemon {
             token_to_user: DashMap::new(),
             resolving: DashMap::new(),
             refused: DashMap::new(),
+            token_history: DashMap::new(),
+            token_recheck_ms: AtomicU64::new(TOKEN_RECHECK.as_millis() as u64),
         }))
     }
 
@@ -156,7 +195,99 @@ impl ProxyDaemon {
     /// Make `token` the only token that resolves to `user_id`.
     fn bind_token(&self, user_id: &str, token: &str) {
         self.token_to_user.retain(|_, u| u != user_id);
+        self.token_history.remove(user_id);
         self.token_to_user.insert(token.to_owned(), user_id.to_owned());
+    }
+
+    /// Map a newer token of the served device to its client without
+    /// switching the client to it yet. Keeps at most [`MAX_EXTRA_TOKENS`].
+    fn add_extra_token(&self, user_id: &str, token: &str) {
+        let mut h = self.token_history.entry(user_id.to_owned()).or_default();
+        h.next_seq += 1;
+        let seq = h.next_seq;
+        h.extra.push_back((token.to_owned(), seq));
+        // The current token was just checked by the caller.
+        h.last_check = Some(Instant::now());
+        self.token_to_user.insert(token.to_owned(), user_id.to_owned());
+        while h.extra.len() > MAX_EXTRA_TOKENS {
+            if let Some((old, _)) = h.extra.pop_front() {
+                self.token_to_user.remove(&old);
+            }
+        }
+    }
+
+    /// Number of tokens that resolve to `user_id`. For tests.
+    #[doc(hidden)]
+    #[allow(dead_code)] // used by integration tests, not the binary
+    pub fn mapped_token_count(&self, user_id: &str) -> usize {
+        self.token_to_user.iter().filter(|e| e.value() == user_id).count()
+    }
+
+    /// Change how often a client's own token is re-checked while its
+    /// device uses a newer one. For tests.
+    #[doc(hidden)]
+    #[allow(dead_code)] // used by integration tests, not the binary
+    pub fn set_token_recheck_interval(&self, interval: Duration) {
+        self.token_recheck_ms.store(interval.as_millis() as u64, Ordering::Relaxed);
+    }
+
+    /// True if `token` is the newest extra token of `user_id`, newer than
+    /// the client's own, and a re-check is due. Marks the check as done.
+    fn recheck_due(&self, user_id: &str, token: &str) -> bool {
+        let Some(mut h) = self.token_history.get_mut(user_id) else { return false };
+        let is_candidate = matches!(h.extra.back(), Some((t, seq)) if t == token && *seq > h.current_seq);
+        let interval = Duration::from_millis(self.token_recheck_ms.load(Ordering::Relaxed));
+        if !is_candidate || h.last_check.is_some_and(|at| at.elapsed() < interval) {
+            return false;
+        }
+        h.last_check = Some(Instant::now());
+        true
+    }
+
+    /// Switch `client` to `token` (one of its device's tokens) and save it.
+    /// Only moves forward: does nothing if `token` is not newer than the
+    /// client's current token. The client's previous token is unmapped.
+    async fn make_current(&self, client: &Arc<PanClient>, token: &str) {
+        let user_id = &client.user_id;
+        {
+            let mut h = self.token_history.entry(user_id.clone()).or_default();
+            let seq = match h.extra.iter().position(|(t, _)| t == token) {
+                Some(pos) => h.extra.remove(pos).map(|(_, seq)| seq).unwrap_or(0),
+                None => {
+                    h.next_seq += 1;
+                    h.next_seq
+                }
+            };
+            if seq <= h.current_seq {
+                return;
+            }
+            h.current_seq = seq;
+        }
+        let old = client.access_token();
+        info!(%user_id, device_id = %client.device_id, "Access token rotated for existing session");
+        client.set_access_token(token);
+        self.token_to_user.remove(&old);
+        self.token_to_user.insert(token.to_owned(), user_id.clone());
+        self.save_session(user_id, &client.device_id, token).await;
+
+        // A logout that removed this client while the save was running has
+        // already deleted (or is about to delete) the saved session; make
+        // sure this save does not outlive it.
+        if !self.pan_clients.contains_key(user_id) {
+            self.purge_session(user_id, &client.device_id, false).await;
+        }
+    }
+
+    /// The device is using `token`, newer than the client's own. If the
+    /// client's token has died, move the client to `token`.
+    async fn advance_if_current_dead(&self, client: &Arc<PanClient>, token: &str) {
+        let lock = self.resolving.entry(token.to_owned()).or_default().clone();
+        let guard = lock.lock().await;
+        if let Whoami::Rejected { .. } = self.whoami(&client.access_token()).await {
+            self.make_current(client, token).await;
+        }
+        drop(guard);
+        self.resolving.remove_if(token, |_, l| Arc::strong_count(l) <= 2);
     }
 
     /// Drop a registered `PanClient` (e.g. on logout) — removes its
@@ -165,6 +296,7 @@ impl ProxyDaemon {
     /// state.
     pub fn remove_client(&self, user_id: &str) -> Option<Arc<PanClient>> {
         self.token_to_user.retain(|_, u| u != user_id);
+        self.token_history.remove(user_id);
         self.refused.retain(|_, (_, u)| u != user_id);
         self.pan_clients.remove(user_id).map(|(_, client)| client)
     }
@@ -303,6 +435,9 @@ impl ProxyDaemon {
     /// first creates the client, the rest wait and then take the fast path.
     pub async fn lookup_client(&self, token: &str) -> ClientLookup {
         if let Some(client) = self.registered_client(token) {
+            if self.recheck_due(&client.user_id, token) {
+                self.advance_if_current_dead(&client, token).await;
+            }
             return ClientLookup::Found(client);
         }
         if let Some(entry) = self.refused.get(token) {
@@ -425,16 +560,13 @@ impl ProxyDaemon {
             // switch the client's token (and the saved one) only when its
             // current token is dead; otherwise just accept this token too.
             if existing.device_id == device_id {
+                // Map it either way; `lookup_client` moves the client to it
+                // later if the current token dies first.
+                self.add_extra_token(&user_id, token);
                 match self.whoami(&existing.access_token()).await {
-                    Whoami::Rejected { .. } => {
-                        info!(%user_id, %device_id, "Access token rotated for existing session");
-                        existing.set_access_token(token);
-                        self.bind_token(&user_id, token);
-                        self.save_session(&user_id, &device_id, token).await;
-                    }
+                    Whoami::Rejected { .. } => self.make_current(&existing, token).await,
                     Whoami::Valid { .. } | Whoami::Failed => {
                         debug!(%user_id, %device_id, "Additional token for existing session");
-                        self.token_to_user.insert(token.to_owned(), user_id);
                     }
                 }
                 return ClientLookup::Found(existing);
@@ -467,6 +599,7 @@ impl ProxyDaemon {
                          (one device per user). Log in through pantalaimon with this device, \
                          or log the served device out, to switch."
                     );
+                    self.refused.retain(|_, (at, _)| at.elapsed() < REFUSAL_TTL);
                     self.refused.insert(token.to_owned(), (Instant::now(), user_id.clone()));
                     return ClientLookup::Unavailable { user_id: Some(user_id) };
                 }

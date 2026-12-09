@@ -1209,6 +1209,84 @@ async fn test_second_valid_token_same_device_does_not_flip() {
     assert_eq!(client.access_token(), T1);
 }
 
+/// The device refreshes early: its new token is accepted while the old one
+/// still works, and once the old one dies the client moves to the new one
+/// (its own homeserver calls would otherwise all get 401).
+#[tokio::test]
+async fn test_client_advances_when_current_token_dies() {
+    let mock = MockServer::start().await;
+    mount_crypto_noise(&mock).await;
+    let (daemon, router, _dir) = make_daemon(&mock).await;
+    let _router = do_login(router, &mock).await;
+    daemon.set_token_recheck_interval(std::time::Duration::ZERO);
+
+    mount_whoami_for(&mock, "syt_new", whoami_device("DEVICE1")).await;
+    mount_whoami_for(&mock, T1, whoami_device("DEVICE1")).await;
+    let ClientLookup::Found(client) = daemon.lookup_client("syt_new").await else {
+        panic!("new token should resolve");
+    };
+    assert_eq!(client.access_token(), T1);
+
+    // T1 expires.
+    mock.reset().await;
+    mount_crypto_noise(&mock).await;
+    mount_whoami_for(&mock, T1, token_rejected(true)).await;
+
+    assert!(matches!(daemon.lookup_client("syt_new").await, ClientLookup::Found(_)));
+    assert_eq!(client.access_token(), "syt_new");
+    assert_eq!(saved_token(&daemon, "DEVICE1").await.as_deref(), Some("syt_new"));
+    assert!(matches!(daemon.lookup_client(T1).await, ClientLookup::NotAuthenticated));
+}
+
+/// A request with an older extra token never moves the client back.
+#[tokio::test]
+async fn test_client_never_advances_to_older_token() {
+    let mock = MockServer::start().await;
+    mount_crypto_noise(&mock).await;
+    let (daemon, router, _dir) = make_daemon(&mock).await;
+    let _router = do_login(router, &mock).await;
+    daemon.set_token_recheck_interval(std::time::Duration::ZERO);
+
+    for t in ["syt_a", "syt_b", T1] {
+        mount_whoami_for(&mock, t, whoami_device("DEVICE1")).await;
+    }
+    let ClientLookup::Found(client) = daemon.lookup_client("syt_a").await else { panic!() };
+    assert!(matches!(daemon.lookup_client("syt_b").await, ClientLookup::Found(_)));
+
+    mock.reset().await;
+    mount_crypto_noise(&mock).await;
+    mount_whoami_for(&mock, T1, token_rejected(true)).await;
+    mount_whoami_for(&mock, "syt_b", token_rejected(true)).await;
+
+    // syt_a is not the newest token: no move.
+    assert!(matches!(daemon.lookup_client("syt_a").await, ClientLookup::Found(_)));
+    assert_eq!(client.access_token(), T1);
+    // syt_b is: the client moves to it.
+    assert!(matches!(daemon.lookup_client("syt_b").await, ClientLookup::Found(_)));
+    assert_eq!(client.access_token(), "syt_b");
+    // syt_b later dies too, but syt_a is older: the client stays put.
+    assert!(matches!(daemon.lookup_client("syt_a").await, ClientLookup::Found(_)));
+    assert_eq!(client.access_token(), "syt_b");
+}
+
+/// Rotating tokens do not pile up in the token map.
+#[tokio::test]
+async fn test_extra_tokens_are_bounded() {
+    let mock = MockServer::start().await;
+    mount_crypto_noise(&mock).await;
+    let (daemon, router, _dir) = make_daemon(&mock).await;
+    let _router = do_login(router, &mock).await;
+
+    mount_whoami_for(&mock, T1, whoami_device("DEVICE1")).await;
+    for i in 0..20 {
+        let t = format!("syt_rot{i}");
+        mount_whoami_for(&mock, &t, whoami_device("DEVICE1")).await;
+        assert!(matches!(daemon.lookup_client(&t).await, ClientLookup::Found(_)));
+    }
+    // The client's own token plus at most three extras.
+    assert_eq!(daemon.mapped_token_count("@alice:localhost"), 4);
+}
+
 /// A second device of a user whose served device is still valid is refused:
 /// its sends get 503, and its logout leaves the other session alone.
 #[tokio::test]
