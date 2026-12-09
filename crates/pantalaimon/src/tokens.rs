@@ -389,6 +389,14 @@ async fn ks_delete(ks: &'static dyn SecretStore, key: String) -> Result<()> {
     run_blocking(ks.gate(), move || ks.delete(&key)).await
 }
 
+/// Record that the keyring may hold a token pan.db no longer points at, so
+/// it is deleted at startup or when the session is removed.
+async fn note_keyring_copy(store: &PanStore, user_id: &str, device_id: &str) {
+    if let Err(e) = store.add_pending_keyring_delete(user_id, device_id).await {
+        warn!(%user_id, %device_id, "Failed to record keyring entry to clean up: {e:#}");
+    }
+}
+
 /// Retry keyring deletes that failed when their session was removed (see
 /// [`delete`]). Run once at startup.
 pub async fn retry_pending_deletes(store: &PanStore, ks: &'static dyn SecretStore) {
@@ -437,6 +445,10 @@ pub async fn save(
     device_id: &str,
     token: &str,
 ) -> Result<()> {
+    // If the token being replaced is in the keyring and this write fails,
+    // that old copy stays there with nothing pointing at it.
+    let replacing_keyring_token =
+        store.load_access_token(user_id, device_id).await.ok().flatten().as_deref() == Some("");
     let db_value = if use_keyring {
         match ks_set(ks, entry_key(user_id, device_id), token.to_owned()).await {
             Ok(()) => {
@@ -455,10 +467,8 @@ pub async fn save(
                 // A write that timed out may still land; remember that the
                 // keyring may hold a copy, so removing the session cleans
                 // it up (and retries if that fails).
-                if e.downcast_ref::<KeyringTimedOut>().is_some() {
-                    if let Err(e) = store.add_pending_keyring_delete(user_id, device_id).await {
-                        warn!(%user_id, %device_id, "Failed to record possible keyring copy: {e:#}");
-                    }
+                if replacing_keyring_token || e.downcast_ref::<KeyringTimedOut>().is_some() {
+                    note_keyring_copy(store, user_id, device_id).await;
                 }
                 token
             }
@@ -501,10 +511,16 @@ pub async fn resolve(
                         "Copied access token to the keyring but could not clear it from pan.db: {e:#}"
                     ),
                 },
-                Err(e) => warn!(
-                    %user_id, %device_id,
-                    "Keyring unavailable, keeping access token in pan.db: {e:#}"
-                ),
+                Err(e) => {
+                    warn!(
+                        %user_id, %device_id,
+                        "Keyring unavailable, keeping access token in pan.db: {e:#}"
+                    );
+                    // A timed-out write may land later (as in `save`).
+                    if e.downcast_ref::<KeyringTimedOut>().is_some() {
+                        note_keyring_copy(store, user_id, device_id).await;
+                    }
+                }
             }
             Some(db_token.to_owned())
         }
@@ -537,7 +553,8 @@ pub async fn resolve(
                     return Some(token);
                 }
                 if let Err(e) = ks_delete(ks, key).await {
-                    warn!(%user_id, %device_id, "Moved access token into pan.db but could not delete the keyring entry: {e:#}");
+                    warn!(%user_id, %device_id, "Moved access token into pan.db but could not delete the keyring entry yet; retrying at next start: {e:#}");
+                    note_keyring_copy(store, user_id, device_id).await;
                 }
                 info!(%user_id, %device_id, "Moved access token from the keyring into pan.db (UseKeyring = False)");
                 Some(token)
@@ -641,6 +658,8 @@ mod tests {
         panic_next: std::sync::atomic::AtomicBool,
         /// Panic in the next call once its hang is over.
         panic_after_hang: std::sync::atomic::AtomicBool,
+        /// Make `delete` fail (other calls work).
+        fail_delete: std::sync::atomic::AtomicBool,
         gate: CallGate,
     }
 
@@ -693,6 +712,9 @@ mod tests {
 
         fn delete(&self, key: &str) -> Result<()> {
             self.check()?;
+            if self.fail_delete.load(Ordering::SeqCst) {
+                anyhow::bail!("keyring delete failed");
+            }
             self.entries.lock().unwrap().remove(key);
             Ok(())
         }
@@ -1057,6 +1079,51 @@ mod tests {
         retry_pending_deletes(&store, working).await;
         assert_eq!(working.entry(U, D), None);
         assert!(store.load_pending_keyring_deletes().await.unwrap().is_empty());
+    }
+
+    /// UseKeyring switched off and the keyring entry can't be deleted after
+    /// moving the token into pan.db: the copy is recorded and removed later,
+    /// even though the keyring is no longer in use.
+    #[tokio::test]
+    async fn keyring_copy_left_by_disabling_keyring_is_cleaned_up() {
+        let (store, _dir) = make_store().await;
+        store.save_access_token(U, D, "").await.unwrap();
+        let ks = FakeKeyring::leak(false);
+        ks.fail_delete.store(true, Ordering::SeqCst);
+        ks.entries.lock().unwrap().insert(entry_key(U, D), "tok".into());
+        assert_eq!(resolve(&store, ks, false, U, D, "").await.as_deref(), Some("tok"));
+        assert_eq!(store.load_pending_keyring_deletes().await.unwrap().len(), 1);
+
+        // Session removed later, keyring still off: the copy is deleted.
+        let working = FakeKeyring::leak(false);
+        working.entries.lock().unwrap().insert(entry_key(U, D), "tok".into());
+        delete(&store, working, false, U, D).await.unwrap();
+        assert_eq!(working.entry(U, D), None);
+        assert!(store.load_pending_keyring_deletes().await.unwrap().is_empty());
+    }
+
+    /// Moving a pan.db token into the keyring times out: the write may land
+    /// later, so it is recorded for cleanup like a timed-out `save`.
+    #[tokio::test]
+    async fn timed_out_migration_into_keyring_is_recorded() {
+        let (store, _dir) = make_store().await;
+        store.save_access_token(U, D, "tok").await.unwrap();
+        let hanging = FakeKeyring::leak_hanging();
+        assert_eq!(resolve(&store, hanging, true, U, D, "tok").await.as_deref(), Some("tok"));
+        assert_eq!(store.load_pending_keyring_deletes().await.unwrap().len(), 1);
+    }
+
+    /// Replacing a keyring-held token when the keyring write fails leaves
+    /// the old copy behind; it is recorded for cleanup.
+    #[tokio::test]
+    async fn failed_save_over_keyring_token_records_old_copy() {
+        let (store, _dir) = make_store().await;
+        let ks = FakeKeyring::leak(false);
+        save(&store, ks, true, U, D, "old").await.unwrap();
+        let failing = FakeKeyring::leak(true);
+        save(&store, failing, true, U, D, "new").await.unwrap();
+        assert_eq!(db_token(&store).await.as_deref(), Some("new"));
+        assert_eq!(store.load_pending_keyring_deletes().await.unwrap().len(), 1);
     }
 
     /// A pending delete must not remove a token saved again since.

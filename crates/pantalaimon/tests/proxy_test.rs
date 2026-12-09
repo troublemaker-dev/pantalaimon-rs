@@ -1503,7 +1503,7 @@ async fn test_refused_second_device_is_cached() {
 
     for _ in 0..3 {
         match daemon.lookup_client("syt_device2").await {
-            ClientLookup::Unavailable { user_id } => {
+            ClientLookup::Unavailable { user_id, .. } => {
                 assert_eq!(user_id.as_deref(), Some("@alice:localhost"))
             }
             _ => panic!("second device should be refused"),
@@ -1645,6 +1645,37 @@ async fn test_logout_refused_when_session_unknown() {
 
     let resp = router.oneshot(post("/_matrix/client/v3/logout", "syt_x")).await.unwrap();
     assert_eq!(resp.status(), 503);
+}
+
+/// A saved session with no client (e.g. its token was unreadable at
+/// startup) whose client setup fails during the logout's lookup: after the
+/// upstream logout succeeds, its saved session must still be removed.
+#[tokio::test]
+async fn test_logout_purges_identified_session_without_client() {
+    let mock = MockServer::start().await;
+    let (daemon, router, _dir) = make_daemon(&mock).await;
+    daemon.store.save_access_token("@alice:localhost", "DEVICE1", "syt_saved").await.unwrap();
+    daemon.store.save_server_user("test", "@alice:localhost").await.unwrap();
+
+    // whoami identifies the token, then the re-check under the user lock
+    // fails, so no client is created.
+    Mock::given(method("GET"))
+        .and(path("/_matrix/client/v3/account/whoami"))
+        .respond_with(whoami_device("DEVICE1"))
+        .up_to_n_times(1)
+        .mount(&mock)
+        .await;
+    mount_whoami(&mock, ResponseTemplate::new(502), 1).await;
+    Mock::given(method("POST"))
+        .and(path("/_matrix/client/v3/logout"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+        .expect(1)
+        .mount(&mock)
+        .await;
+
+    let resp = router.oneshot(post("/_matrix/client/v3/logout", "syt_saved")).await.unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(saved_token(&daemon, "DEVICE1").await, None);
 }
 
 /// A legacy multi-device user whose newest device's token can't be read

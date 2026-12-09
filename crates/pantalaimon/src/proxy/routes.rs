@@ -206,7 +206,7 @@ pub async fn login(
 async fn identify_for_logout(daemon: &ProxyDaemon, token: &str) -> Result<ClientLookup, Response> {
     for _ in 0..2 {
         match daemon.lookup_client(token).await {
-            ClientLookup::Unavailable { user_id: None } => continue,
+            ClientLookup::Unavailable { user_id: None, .. } => continue,
             found => return Ok(found),
         }
     }
@@ -222,18 +222,43 @@ pub async fn logout(
     req: Request,
 ) -> Result<Response, AppError> {
     let token = extract_token(&req);
-    let client = match &token {
+    let lookup = match &token {
         Some(tok) => match identify_for_logout(&daemon, tok).await {
-            Ok(ClientLookup::Found(client)) => Some(client),
-            Ok(_) => None,
+            Ok(lookup) => Some(lookup),
             Err(resp) => return Ok(resp),
         },
         None => None,
+    };
+    let (client, unserved) = match lookup {
+        Some(ClientLookup::Found(client)) => (Some(client), None),
+        // Identified, but no client for it: a refused second device, or
+        // a saved session whose client couldn't be set up (keyring
+        // unreadable at startup, crypto store failed to open).
+        Some(ClientLookup::Unavailable { user_id: Some(u), device_id: Some(d) }) => (None, Some((u, d))),
+        _ => (None, None),
     };
 
     let (status, resp_headers, resp_bytes) = forward_post(&daemon, req).await?;
 
     if status.is_success() {
+        if let Some((user_id, device_id)) = unserved {
+            // Its saved session (if any) holds a token that is dead now;
+            // remove it so the next start doesn't restore it.
+            let daemon = daemon.clone();
+            let task = tokio::spawn(async move {
+                let _user = daemon.lock_user(&user_id).await;
+                let served = daemon
+                    .pan_clients
+                    .get(&user_id)
+                    .is_some_and(|c| c.device_id == device_id);
+                if !served {
+                    daemon.purge_session(&user_id, &device_id, true).await;
+                }
+            });
+            if let Err(e) = task.await {
+                warn!("Logout cleanup task failed: {e}");
+            }
+        }
         if let Some(client) = client {
             // The device is gone upstream now. Finish the cleanup in its own
             // task so a client disconnect can't leave it half done (a saved
@@ -273,7 +298,7 @@ pub async fn logout_all(
     let user_id = match &token {
         Some(tok) => match identify_for_logout(&daemon, tok).await {
             Ok(ClientLookup::Found(client)) => Some(client.user_id.clone()),
-            Ok(ClientLookup::Unavailable { user_id }) => user_id,
+            Ok(ClientLookup::Unavailable { user_id, .. }) => user_id,
             Ok(ClientLookup::NotAuthenticated) => None,
             Err(resp) => return Ok(resp),
         },

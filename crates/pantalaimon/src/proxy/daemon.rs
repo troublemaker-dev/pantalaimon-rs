@@ -70,11 +70,11 @@ pub struct ProxyDaemon {
     /// encryption.
     resolving: DashMap<String, Arc<tokio::sync::Mutex<()>>>,
 
-    /// Recently refused second-device tokens: token → (when, user_id).
+    /// Recently refused second-device tokens: token → (when, user_id, device_id).
     /// Saves two whoami calls per request from a client that keeps polling
     /// through pantalaimon, and keeps the refusal warning to once per
     /// [`REFUSAL_TTL`]. Cleared for a user whenever their client changes.
-    refused: DashMap<String, (Instant, String)>,
+    refused: DashMap<String, (Instant, String, String)>,
 
     /// One lock per user, held while that user's client or saved session
     /// changes: token switches, auto-create and stale-device replacement,
@@ -153,8 +153,9 @@ pub enum ClientLookup {
     /// The token may be valid but pantalaimon could not set up a client for
     /// it (homeserver unreachable, crypto store failed to open, or a second
     /// device of a user already served). Requests that need encryption must
-    /// not be forwarded as plaintext. `user_id` is set when whoami succeeded.
-    Unavailable { user_id: Option<String> },
+    /// not be forwarded as plaintext. `user_id` and `device_id` are set when
+    /// whoami identified the token.
+    Unavailable { user_id: Option<String>, device_id: Option<String> },
 }
 
 /// A token's entry in `ProxyDaemon::resolving`, removed again when this is
@@ -244,7 +245,7 @@ impl ProxyDaemon {
     pub fn register_client(&self, client: Arc<PanClient>) {
         let user_id = client.user_id.clone();
         self.bind_token(&user_id, &client.access_token());
-        self.refused.retain(|_, (_, u)| *u != user_id);
+        self.refused.retain(|_, (_, u, _)| *u != user_id);
         self.pan_clients.insert(user_id, client);
     }
 
@@ -254,7 +255,7 @@ impl ProxyDaemon {
     pub fn relogin_client(&self, client: &Arc<PanClient>, token: &str) {
         client.set_access_token(token);
         self.bind_token(&client.user_id, token);
-        self.refused.retain(|_, (_, u)| *u != client.user_id);
+        self.refused.retain(|_, (_, u, _)| *u != client.user_id);
     }
 
     /// Make `token` the only token that resolves to `user_id`.
@@ -392,7 +393,7 @@ impl ProxyDaemon {
     pub fn remove_client(&self, user_id: &str) -> Option<Arc<PanClient>> {
         self.token_to_user.retain(|_, u| u != user_id);
         self.token_history.remove(user_id);
-        self.refused.retain(|_, (_, u)| u != user_id);
+        self.refused.retain(|_, (_, u, _)| u != user_id);
         self.pan_clients.remove(user_id).map(|(_, client)| client)
     }
 
@@ -572,9 +573,12 @@ impl ProxyDaemon {
             return ClientLookup::Found(client);
         }
         if let Some(entry) = self.refused.get(token) {
-            let (at, user_id) = entry.value();
+            let (at, user_id, device_id) = entry.value();
             if at.elapsed() < REFUSAL_TTL {
-                return ClientLookup::Unavailable { user_id: Some(user_id.clone()) };
+                return ClientLookup::Unavailable {
+                    user_id: Some(user_id.clone()),
+                    device_id: Some(device_id.clone()),
+                };
             }
         }
 
@@ -725,7 +729,7 @@ impl ProxyDaemon {
         let (user_id, device_id) = match self.whoami(token).await {
             Whoami::Valid { user_id, device_id } => (user_id, device_id),
             Whoami::Rejected { .. } => return ClientLookup::NotAuthenticated,
-            Whoami::Failed => return ClientLookup::Unavailable { user_id: None },
+            Whoami::Failed => return ClientLookup::Unavailable { user_id: None, device_id: None },
         };
         // Held for the rest of this function: it may replace, switch or
         // create the user's client and saved session.
@@ -790,9 +794,9 @@ impl ProxyDaemon {
                      (one device per user). Log in through pantalaimon with this device, \
                      or log the served device out, to switch."
                 );
-                self.refused.retain(|_, (at, _)| at.elapsed() < REFUSAL_TTL);
-                self.refused.insert(token.to_owned(), (Instant::now(), user_id.clone()));
-                return ClientLookup::Unavailable { user_id: Some(user_id) };
+                self.refused.retain(|_, (at, _, _)| at.elapsed() < REFUSAL_TTL);
+                self.refused.insert(token.to_owned(), (Instant::now(), user_id.clone(), device_id.clone()));
+                return ClientLookup::Unavailable { user_id: Some(user_id), device_id: Some(device_id) };
             }
         }
 
@@ -808,7 +812,7 @@ impl ProxyDaemon {
         match self.whoami(token).await {
             Whoami::Valid { user_id: u, device_id: d } if u == user_id && d == device_id => {}
             Whoami::Rejected { .. } => return ClientLookup::NotAuthenticated,
-            _ => return ClientLookup::Unavailable { user_id: Some(user_id) },
+            _ => return ClientLookup::Unavailable { user_id: Some(user_id), device_id: Some(device_id) },
         }
 
         info!(%user_id, %device_id, "auto-creating PanClient for resumed session");
@@ -828,7 +832,7 @@ impl ProxyDaemon {
             Ok(client) => Arc::new(client),
             Err(e) => {
                 warn!(%user_id, "auto-create PanClient failed: {e}");
-                return ClientLookup::Unavailable { user_id: Some(user_id) };
+                return ClientLookup::Unavailable { user_id: Some(user_id), device_id: Some(device_id) };
             }
         };
         client.clone().start_sync().await;
