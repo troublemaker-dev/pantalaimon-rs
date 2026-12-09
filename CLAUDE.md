@@ -156,7 +156,7 @@ INI format, `[Default]` section + one section per server. Key options:
 - `panmediainfo` — media encryption keys keyed by `(server, mxc_server, mxc_path)`
 - `panuploadinfo` — filename + mimetype for uploaded media
 - `pantofudevices` — TOFU-pinned device keys
-- `pendingkeyringdeletes` — keyring entries whose delete failed when their session was removed; retried at startup (`tokens::retry_pending_deletes`), cleared by a new keyring save for the same session
+- `pendingkeyringdeletes` — keyring entries that may hold a token they shouldn't: a timed-out keyring write (could land later), or a delete that failed when the session was removed; retried at startup (`tokens::retry_pending_deletes`), cleared by a new keyring save for the same session
 - `schema_version` — migration tracking
 
 Crypto state (Olm/Megolm sessions, device keys, verification state) is stored separately per user in `matrix-sdk-sqlite` (`SqliteCryptoStore`) under `<data_dir>/crypto-<user>_<device>/`.
