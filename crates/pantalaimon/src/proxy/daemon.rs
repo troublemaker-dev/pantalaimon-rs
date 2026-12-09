@@ -600,10 +600,13 @@ impl ProxyDaemon {
     /// deleting the saved session, so a save that is still running cannot
     /// write it back afterwards.
     pub async fn settle_token(&self, token: &str) {
-        let lock = self.resolving.get(token).map(|l| l.clone());
-        if let Some(lock) = lock {
-            drop(lock.lock().await);
+        if !self.resolving.contains_key(token) {
+            return;
         }
+        // Through `ResolvingEntry`, so the map entry is removed afterwards
+        // even if the lookup we waited for finished while we held it.
+        let entry = ResolvingEntry::new(&self.resolving, token);
+        drop(entry.lock().lock().await);
     }
 
     /// Slow path of [`lookup_client`](Self::lookup_client). Call only while

@@ -247,14 +247,28 @@ pub async fn logout_all(
     // The user whose devices are being logged out. A second-device token
     // (`Unavailable` with a known user) still identifies the user, and
     // logout/all invalidates the served device's token too.
-    let user_id = match &token {
-        Some(tok) => match daemon.lookup_client(tok).await {
-            ClientLookup::Found(client) => Some(client.user_id.clone()),
-            ClientLookup::Unavailable { user_id } => user_id,
-            ClientLookup::NotAuthenticated => None,
-        },
-        None => None,
-    };
+    let mut user_id = None;
+    if let Some(tok) = &token {
+        // Once the upstream logout succeeds the token is dead and the user
+        // can't be identified any more, so don't forward blind: retry an
+        // inconclusive lookup once, then refuse.
+        for attempt in 0..2 {
+            match daemon.lookup_client(tok).await {
+                ClientLookup::Found(client) => user_id = Some(client.user_id.clone()),
+                ClientLookup::Unavailable { user_id: Some(u) } => user_id = Some(u),
+                ClientLookup::NotAuthenticated => {}
+                ClientLookup::Unavailable { user_id: None } if attempt == 0 => continue,
+                ClientLookup::Unavailable { user_id: None } => {
+                    warn!("Could not identify the user for logout/all; refusing it");
+                    return Ok(matrix_error(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "pantalaimon could not verify this session; try again",
+                    ));
+                }
+            }
+            break;
+        }
+    }
 
     let (status, resp_headers, resp_bytes) = forward_post(&daemon, req).await?;
 

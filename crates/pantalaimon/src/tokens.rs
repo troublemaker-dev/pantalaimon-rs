@@ -181,7 +181,13 @@ impl OsKeyring {
         // process and callers report it as hung. No new open is started
         // while one is outstanding, so a hung open leaks one thread rather
         // than one per retry.
-        let opened = (self.open)();
+        // A panicking backend must not leave the state at Opening (which
+        // would read as hung until restart); treat it as a failed open so
+        // the normal retry applies.
+        let opened = std::panic::catch_unwind(std::panic::AssertUnwindSafe(self.open))
+            .unwrap_or_else(|_| {
+                Err(keyring_core::Error::PlatformFailure("opening the store panicked".into()))
+            });
 
         let mut state = self.lock_state();
         let result = match opened {
@@ -368,6 +374,38 @@ async fn ks_delete(ks: &'static dyn SecretStore, key: String) -> Result<()> {
     run_blocking(ks.gate(), move || ks.delete(&key)).await
 }
 
+/// Retry keyring deletes that failed when their session was removed (see
+/// [`delete`]). Run once at startup.
+pub async fn retry_pending_deletes(store: &PanStore, ks: &'static dyn SecretStore) {
+    let pending = match store.load_pending_keyring_deletes().await {
+        Ok(p) => p,
+        Err(e) => {
+            warn!("load_pending_keyring_deletes: {e:#}");
+            return;
+        }
+    };
+    for (user_id, device_id) in pending {
+        // Saved again since (re-login): the entry is live now.
+        if store.load_access_token(&user_id, &device_id).await.ok().flatten().as_deref() == Some("")
+        {
+            let _ = store.remove_pending_keyring_delete(&user_id, &device_id).await;
+            continue;
+        }
+        match ks_delete(ks, entry_key(&user_id, &device_id)).await {
+            Ok(()) => {
+                info!(%user_id, %device_id, "Deleted keyring entry of a removed session");
+                if let Err(e) = store.remove_pending_keyring_delete(&user_id, &device_id).await {
+                    warn!(%user_id, %device_id, "Failed to clear pending keyring delete: {e:#}");
+                }
+            }
+            Err(e) => warn!(
+                %user_id, %device_id,
+                "Keyring entry of a removed session still could not be deleted: {e:#}"
+            ),
+        }
+    }
+}
+
 /// Persist a newly issued access token for `(user_id, device_id)`.
 pub async fn save(
     store: &PanStore,
@@ -379,7 +417,14 @@ pub async fn save(
 ) -> Result<()> {
     let db_value = if use_keyring {
         match ks_set(ks, entry_key(user_id, device_id), token.to_owned()).await {
-            Ok(()) => "",
+            Ok(()) => {
+                // The entry holds a live token again; a deletion still
+                // pending from an earlier logout must not remove it.
+                if let Err(e) = store.remove_pending_keyring_delete(user_id, device_id).await {
+                    warn!(%user_id, %device_id, "Failed to clear pending keyring delete: {e:#}");
+                }
+                ""
+            }
             Err(e) => {
                 warn!(
                     %user_id, %device_id,
@@ -514,8 +559,12 @@ pub async fn delete(
             if in_keyring {
                 warn!(
                     %user_id, %device_id,
-                    "Session removed, but its keyring entry could not be deleted: {e:#}"
+                    "Session removed, but its keyring entry could not be deleted yet; \
+                     retrying at next start: {e:#}"
                 );
+                // The row was the only record of the entry; keep one so the
+                // token doesn't stay in the keyring forever.
+                store.add_pending_keyring_delete(user_id, device_id).await?;
             } else {
                 debug!(%user_id, %device_id, "No keyring entry removed: {e:#}");
             }
@@ -884,6 +933,64 @@ mod tests {
         assert_eq!(resolve(&store, ks, true, U, D, "").await, None);
         assert!(started.elapsed() < KEYRING_TIMEOUT * 2, "resolve waited for the hung call");
         assert_eq!(db_token(&store).await.as_deref(), Some(""));
+    }
+
+    /// A backend that panics while opening is treated as a failed open and
+    /// retried, not reported as hung until restart.
+    #[test]
+    fn os_keyring_recovers_from_panicking_open() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        static OPENS: AtomicUsize = AtomicUsize::new(0);
+
+        fn open() -> keyring_core::Result<Arc<CredentialStore>> {
+            if OPENS.fetch_add(1, Ordering::SeqCst) == 0 {
+                panic!("backend bug");
+            }
+            Ok(keyring_core::mock::Store::new()?)
+        }
+
+        let ks = OsKeyring::new(open);
+        let err = ks.set("k", "v").unwrap_err().to_string();
+        assert!(err.contains("panicked"), "{err}");
+        assert!(!ks.open_is_hung());
+
+        std::thread::sleep(STORE_RETRY_INTERVAL * 2);
+        ks.set("k", "v").unwrap();
+        assert_eq!(OPENS.load(Ordering::SeqCst), 2);
+    }
+
+    /// A keyring delete that fails when a session is removed is retried at
+    /// the next start, so the token doesn't stay in the keyring.
+    #[tokio::test]
+    async fn failed_keyring_delete_is_retried() {
+        let (store, _dir) = make_store().await;
+        let ks = FakeKeyring::leak(false);
+        save(&store, ks, true, U, D, "tok").await.unwrap();
+
+        let failing: &'static FakeKeyring = FakeKeyring::leak(true);
+        failing.entries.lock().unwrap().insert(entry_key(U, D), "tok".into());
+        delete(&store, failing, true, U, D).await.unwrap();
+        assert_eq!(failing.entry(U, D).as_deref(), Some("tok"));
+        assert_eq!(store.load_pending_keyring_deletes().await.unwrap().len(), 1);
+
+        // Next start, keyring working.
+        let working: &'static FakeKeyring = FakeKeyring::leak(false);
+        working.entries.lock().unwrap().insert(entry_key(U, D), "tok".into());
+        retry_pending_deletes(&store, working).await;
+        assert_eq!(working.entry(U, D), None);
+        assert!(store.load_pending_keyring_deletes().await.unwrap().is_empty());
+    }
+
+    /// A pending delete must not remove a token saved again since.
+    #[tokio::test]
+    async fn pending_delete_cleared_by_new_save() {
+        let (store, _dir) = make_store().await;
+        let ks = FakeKeyring::leak(false);
+        store.add_pending_keyring_delete(U, D).await.unwrap();
+        save(&store, ks, true, U, D, "new").await.unwrap();
+        retry_pending_deletes(&store, ks).await;
+        assert_eq!(ks.entry(U, D).as_deref(), Some("new"));
     }
 
     #[test]

@@ -142,6 +142,9 @@ async fn run() -> Result<()> {
     if pan_conf.servers.values().any(|s| s.use_keyring) {
         tokens::check_os_keyring().await;
     }
+    // Keyring entries of removed sessions whose delete failed last time.
+    // Touches the keyring only if there are any.
+    tokens::retry_pending_deletes(&store, &tokens::OS_KEYRING).await;
 
     // Restore PanClients for every user that was logged in during a previous run.
     for (server_name, server_conf) in &pan_conf.servers {
