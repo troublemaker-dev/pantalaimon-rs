@@ -326,7 +326,8 @@ impl PanStore {
     }
 
     /// Load (user_id, device_id, db_token) for every user belonging to
-    /// `server_name`.  `db_token` is empty when the token is kept in the OS
+    /// `server_name`, oldest session first (by rowid; a token update keeps
+    /// the row, so this is the order sessions were first saved).  `db_token` is empty when the token is kept in the OS
     /// keyring; resolve it with `tokens::resolve`.
     pub async fn load_session_tokens(
         &self,
@@ -341,7 +342,8 @@ impl PanStore {
                  FROM accesstokens at
                  JOIN serverusers su ON su.user_id = at.user_id
                  JOIN servers s ON s.id = su.server_id
-                 WHERE s.name = ?1",
+                 WHERE s.name = ?1
+                 ORDER BY at.rowid",
             )?;
             let rows = stmt.query_map(params![server_name], |r| {
                 Ok((

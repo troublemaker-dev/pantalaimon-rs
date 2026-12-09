@@ -97,6 +97,12 @@ At startup pantalaimon moves each saved token to wherever the current setting sa
 
 > Versions up to 0.11.0 never wrote to the real OS keyring, even with `UseKeyring = True`; tokens were always in `pan.db`. The first start after upgrading moves them.
 
+#### One device per user
+
+pantalaimon serves one device per Matrix account. A second device of the same account using the proxy is refused (sends and uploads return 503) while the first is still logged in; log in through pantalaimon with the device you want, or log the other one out, to switch.
+
+Earlier versions kept a saved session for every device you logged in with. On the first start after upgrading, pantalaimon removes saved devices that were logged out upstream and restores the most recently created of the rest. If it can't tell which one you use, it logs a warning naming the devices; log in again through pantalaimon with the right one.
+
 #### Downgrading
 
 Older versions can't read tokens from the keyring: they see the empty placeholder in `pan.db` and restore every session with an empty access token. Before going back to 0.11.0 or earlier, set `UseKeyring = False` and start the current version once. That moves every token back into `pan.db`, after which the older binary works as before.

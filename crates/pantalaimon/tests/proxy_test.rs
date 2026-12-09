@@ -1244,10 +1244,11 @@ async fn test_stale_device_replaced_by_new_device() {
     assert!(!device1_store.exists());
 }
 
-/// A soft-logged-out device still exists upstream: replacing it keeps its
-/// crypto store.
+/// An expired token (`soft_logout`, e.g. short-lived tokens under refresh
+/// or MAS) means the served device is alive and will refresh. A second
+/// device must not evict it.
 #[tokio::test]
-async fn test_soft_logged_out_device_keeps_crypto_store() {
+async fn test_expired_served_token_does_not_evict_device() {
     let mock = MockServer::start().await;
     mount_crypto_noise(&mock).await;
     let (daemon, router, dir) = make_daemon(&mock).await;
@@ -1258,9 +1259,92 @@ async fn test_soft_logged_out_device_keeps_crypto_store() {
     mount_whoami_for(&mock, "syt_device2", whoami_device("DEVICE2")).await;
     mount_whoami_for(&mock, T1, token_rejected(true)).await;
 
-    assert!(matches!(daemon.lookup_client("syt_device2").await, ClientLookup::Found(_)));
-    assert_eq!(saved_token(&daemon, "DEVICE1").await, None);
+    assert!(matches!(daemon.lookup_client("syt_device2").await, ClientLookup::Unavailable { .. }));
+    assert_eq!(daemon.pan_clients.get("@alice:localhost").unwrap().device_id, "DEVICE1");
+    assert_eq!(saved_token(&daemon, "DEVICE1").await.as_deref(), Some(T1));
     assert!(device1_store.exists());
+
+    // DEVICE1 comes back with its refreshed token and is served as before.
+    mount_whoami_for(&mock, "syt_refreshed", whoami_device("DEVICE1")).await;
+    assert!(matches!(daemon.lookup_client("syt_refreshed").await, ClientLookup::Found(_)));
+}
+
+/// A refused second-device token is remembered briefly, so a polling client
+/// does not cost two whoami calls per request.
+#[tokio::test]
+async fn test_refused_second_device_is_cached() {
+    let mock = MockServer::start().await;
+    mount_crypto_noise(&mock).await;
+    let (daemon, router, _dir) = make_daemon(&mock).await;
+    let _router = do_login(router, &mock).await;
+
+    for (token, device) in [("syt_device2", "DEVICE2"), (T1, "DEVICE1")] {
+        Mock::given(method("GET"))
+            .and(path("/_matrix/client/v3/account/whoami"))
+            .and(header("authorization", format!("Bearer {token}").as_str()))
+            .respond_with(whoami_device(device))
+            .expect(1)
+            .mount(&mock)
+            .await;
+    }
+
+    for _ in 0..3 {
+        match daemon.lookup_client("syt_device2").await {
+            ClientLookup::Unavailable { user_id } => {
+                assert_eq!(user_id.as_deref(), Some("@alice:localhost"))
+            }
+            _ => panic!("second device should be refused"),
+        }
+    }
+}
+
+/// Saved sessions from before one-device-per-user: several rows for one
+/// user. A device logged out upstream is purged; the newest live device is
+/// restored; other users are untouched.
+#[tokio::test]
+async fn test_restore_selection_purges_dead_legacy_device() {
+    let mock = MockServer::start().await;
+    let (daemon, _router, _dir) = make_daemon(&mock).await;
+    for (user, device, token) in [
+        ("@alice:localhost", "DEVICE1", "t1"),
+        ("@alice:localhost", "DEVICE2", "t2"),
+        ("@bob:localhost", "DEVICE3", "t3"),
+    ] {
+        daemon.store.save_access_token(user, device, token).await.unwrap();
+        daemon.store.save_server_user("test", user).await.unwrap();
+    }
+    mount_whoami_for(&mock, "t1", token_rejected(false)).await;
+    mount_whoami_for(&mock, "t2", whoami_device("DEVICE2")).await;
+
+    let sessions = daemon.store.load_session_tokens("test").await.unwrap();
+    let selected = daemon.select_sessions_to_restore(sessions).await;
+
+    let picked: Vec<(&str, &str)> =
+        selected.iter().map(|(u, d, _)| (u.as_str(), d.as_str())).collect();
+    assert_eq!(picked, vec![("@alice:localhost", "DEVICE2"), ("@bob:localhost", "DEVICE3")]);
+    assert_eq!(saved_token(&daemon, "DEVICE1").await, None);
+}
+
+/// When more than one legacy device may still be alive (here one valid, one
+/// expired), the most recently created is restored and the other is kept
+/// on disk rather than guessed away.
+#[tokio::test]
+async fn test_restore_selection_keeps_ambiguous_legacy_devices() {
+    let mock = MockServer::start().await;
+    let (daemon, _router, _dir) = make_daemon(&mock).await;
+    for (device, token) in [("DEVICE1", "t1"), ("DEVICE2", "t2")] {
+        daemon.store.save_access_token("@alice:localhost", device, token).await.unwrap();
+    }
+    daemon.store.save_server_user("test", "@alice:localhost").await.unwrap();
+    mount_whoami_for(&mock, "t1", whoami_device("DEVICE1")).await;
+    mount_whoami_for(&mock, "t2", token_rejected(true)).await;
+
+    let sessions = daemon.store.load_session_tokens("test").await.unwrap();
+    let selected = daemon.select_sessions_to_restore(sessions).await;
+
+    assert_eq!(selected.len(), 1);
+    assert_eq!(selected[0].1, "DEVICE2");
+    assert_eq!(saved_token(&daemon, "DEVICE1").await.as_deref(), Some("t1"));
 }
 
 /// Logging in through pantalaimon as a new device drops the previous

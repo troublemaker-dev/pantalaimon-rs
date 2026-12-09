@@ -1,4 +1,8 @@
-use std::{path::PathBuf, sync::Arc};
+use std::{
+    path::PathBuf,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use anyhow::Result;
 use axum::{body::Body, extract::Request, response::Response};
@@ -61,7 +65,16 @@ pub struct ProxyDaemon {
     /// PanClient, and later ones wait for it instead of proceeding without
     /// encryption.
     resolving: DashMap<String, Arc<tokio::sync::Mutex<()>>>,
+
+    /// Recently refused second-device tokens: token → (when, user_id).
+    /// Saves two whoami calls per request from a client that keeps polling
+    /// through pantalaimon, and keeps the refusal warning to once per
+    /// [`REFUSAL_TTL`]. Cleared for a user whenever their client changes.
+    refused: DashMap<String, (Instant, String)>,
 }
+
+/// How long a second-device refusal is remembered.
+const REFUSAL_TTL: Duration = Duration::from_secs(30);
 
 /// Result of looking up the `PanClient` for an access token.
 pub enum ClientLookup {
@@ -115,6 +128,7 @@ impl ProxyDaemon {
             pan_clients: DashMap::new(),
             token_to_user: DashMap::new(),
             resolving: DashMap::new(),
+            refused: DashMap::new(),
         }))
     }
 
@@ -129,6 +143,7 @@ impl ProxyDaemon {
     pub fn register_client(&self, client: Arc<PanClient>) {
         let user_id = client.user_id.clone();
         self.bind_token(&user_id, &client.access_token());
+        self.refused.retain(|_, (_, u)| *u != user_id);
         self.pan_clients.insert(user_id, client);
     }
 
@@ -144,6 +159,7 @@ impl ProxyDaemon {
     /// state.
     pub fn remove_client(&self, user_id: &str) -> Option<Arc<PanClient>> {
         self.token_to_user.retain(|_, u| u != user_id);
+        self.refused.retain(|_, (_, u)| u != user_id);
         self.pan_clients.remove(user_id).map(|(_, client)| client)
     }
 
@@ -173,6 +189,62 @@ impl ProxyDaemon {
                 }
             }
         }
+    }
+
+    /// Choose which saved session to restore for each user at startup.
+    ///
+    /// `sessions` is (user_id, device_id, token), oldest first. Before
+    /// pantalaimon kept one device per user, logins never removed the
+    /// previous device's row, so a user may have several. For those, each
+    /// token is checked with whoami: devices logged out upstream are purged;
+    /// of the rest (valid, expired-but-alive, or unknown because whoami
+    /// failed) the most recently created is restored. If more than one may
+    /// still be alive, the others are kept on disk and a warning names them.
+    pub async fn select_sessions_to_restore(
+        &self,
+        sessions: Vec<(String, String, String)>,
+    ) -> Vec<(String, String, String)> {
+        let mut by_user: indexmap::IndexMap<String, Vec<(String, String)>> =
+            indexmap::IndexMap::new();
+        for (user_id, device_id, token) in sessions {
+            by_user.entry(user_id).or_default().push((device_id, token));
+        }
+
+        let mut selected = Vec::new();
+        for (user_id, mut devices) in by_user {
+            if devices.len() == 1 {
+                let (device_id, token) = devices.pop().unwrap();
+                selected.push((user_id, device_id, token));
+                continue;
+            }
+
+            let checks =
+                futures_util::future::join_all(devices.iter().map(|(_, t)| self.whoami(t))).await;
+            let mut alive = Vec::new();
+            for ((device_id, token), check) in devices.into_iter().zip(checks) {
+                match check {
+                    Whoami::Rejected { soft_logout: false } => {
+                        info!(%user_id, %device_id, "Saved session was logged out upstream; removing it");
+                        self.purge_session(&user_id, &device_id, true).await;
+                    }
+                    _ => alive.push((device_id, token)),
+                }
+            }
+
+            let Some((device_id, token)) = alive.pop() else { continue };
+            if !alive.is_empty() {
+                let others: Vec<&str> = alive.iter().map(|(d, _)| d.as_str()).collect();
+                warn!(
+                    %user_id, restoring = %device_id, not_restored = ?others,
+                    "Several saved devices for one user; pantalaimon serves one device per \
+                     user and is restoring the most recently created. If that is not the \
+                     device you use, log in again through pantalaimon with the right one \
+                     (or log the others out)."
+                );
+            }
+            selected.push((user_id, device_id, token));
+        }
+        selected
     }
 
     /// Purge every saved session of `user_id` except `keep_device`.
@@ -223,6 +295,12 @@ impl ProxyDaemon {
     pub async fn lookup_client(&self, token: &str) -> ClientLookup {
         if let Some(client) = self.registered_client(token) {
             return ClientLookup::Found(client);
+        }
+        if let Some(entry) = self.refused.get(token) {
+            let (at, user_id) = entry.value();
+            if at.elapsed() < REFUSAL_TTL {
+                return ClientLookup::Unavailable { user_id: Some(user_id.clone()) };
+            }
         }
 
         let lock = self.resolving.entry(token.to_owned()).or_default().clone();
@@ -338,26 +416,29 @@ impl ProxyDaemon {
 
             // Another device of the same account. pantalaimon keeps one
             // client per user, and that client's Olm identity belongs to its
-            // own device. If that device is still live, refuse this one:
-            // encrypting with the other identity would send as the wrong
-            // device. If its token is dead, it is stale; replace it.
+            // own device. Replace the served device only if it is gone
+            // upstream (hard logout). An expired token (`soft_logout`, e.g.
+            // short-lived tokens under refresh / MAS) means the device is
+            // alive and will come back with a new token, so it keeps its
+            // place and this one is refused: encrypting with the other
+            // device's identity would send as the wrong device.
             match self.whoami(&existing.access_token()).await {
-                Whoami::Rejected { soft_logout } => {
+                Whoami::Rejected { soft_logout: false } => {
                     info!(
                         %user_id, %device_id, stale_device_id = %existing.device_id,
-                        "Existing session's token is no longer valid; replacing it with this device"
+                        "Served device was logged out upstream; replacing it with this device"
                     );
                     self.remove_client(&user_id);
-                    // A soft-logged-out device still exists upstream: keep
-                    // its keys in case it comes back with a new token.
-                    self.purge_session(&user_id, &existing.device_id, !soft_logout).await;
+                    self.purge_session(&user_id, &existing.device_id, true).await;
                 }
-                Whoami::Valid { .. } | Whoami::Failed => {
+                Whoami::Valid { .. } | Whoami::Rejected { soft_logout: true } | Whoami::Failed => {
                     warn!(
-                        %user_id, %device_id, existing_device_id = %existing.device_id,
-                        "Token belongs to a second device of a user pantalaimon already serves; \
-                         only one device per user is supported"
+                        %user_id, %device_id, served_device_id = %existing.device_id,
+                        "Refusing a second device of a user pantalaimon already serves \
+                         (one device per user). Log in through pantalaimon with this device, \
+                         or log the served device out, to switch."
                     );
+                    self.refused.insert(token.to_owned(), (Instant::now(), user_id.clone()));
                     return ClientLookup::Unavailable { user_id: Some(user_id) };
                 }
             }

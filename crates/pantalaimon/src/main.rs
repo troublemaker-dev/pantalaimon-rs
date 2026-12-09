@@ -175,14 +175,16 @@ async fn run() -> Result<()> {
         ))
         .await;
 
-        for (user_id, device_id, token) in resolved {
-            let Some(token) = token else {
-                continue;
-            };
+        let daemon = daemons.get(server_name).unwrap().clone();
+        let resolved = resolved
+            .into_iter()
+            .filter_map(|(user_id, device_id, token)| Some((user_id, device_id, token?)))
+            .collect();
+        let selected = daemon.select_sessions_to_restore(resolved).await;
 
+        for (user_id, device_id, token) in selected {
             info!(%user_id, %device_id, server = %server_name, "Restored session");
 
-            let daemon = daemons.get(server_name).unwrap().clone();
             let client = match PanClient::new(
                 user_id,
                 device_id,
