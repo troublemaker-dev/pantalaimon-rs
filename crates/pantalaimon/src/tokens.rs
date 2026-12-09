@@ -385,11 +385,18 @@ pub async fn retry_pending_deletes(store: &PanStore, ks: &'static dyn SecretStor
         }
     };
     for (user_id, device_id) in pending {
-        // Saved again since (re-login): the entry is live now.
-        if store.load_access_token(&user_id, &device_id).await.ok().flatten().as_deref() == Some("")
-        {
-            let _ = store.remove_pending_keyring_delete(&user_id, &device_id).await;
-            continue;
+        match store.load_access_token(&user_id, &device_id).await {
+            // Saved again since (re-login): the entry is live now.
+            Ok(Some(t)) if t.is_empty() => {
+                let _ = store.remove_pending_keyring_delete(&user_id, &device_id).await;
+                continue;
+            }
+            Ok(_) => {}
+            // Can't tell whether the entry is live; try again next start.
+            Err(e) => {
+                warn!(%user_id, %device_id, "Skipping pending keyring delete: {e:#}");
+                continue;
+            }
         }
         match ks_delete(ks, entry_key(&user_id, &device_id)).await {
             Ok(()) => {
@@ -566,7 +573,12 @@ pub async fn delete(
                 // token doesn't stay in the keyring forever.
                 store.add_pending_keyring_delete(user_id, device_id).await?;
             } else {
-                debug!(%user_id, %device_id, "No keyring entry removed: {e:#}");
+                // Usually there is no entry. But a write that timed out may
+                // have landed after all, so queue the delete rather than
+                // risk leaving a live token behind (a missing entry is
+                // cheap to delete again).
+                debug!(%user_id, %device_id, "Keyring delete failed, queued for retry: {e:#}");
+                store.add_pending_keyring_delete(user_id, device_id).await?;
             }
         }
     }
@@ -980,6 +992,17 @@ mod tests {
         retry_pending_deletes(&store, working).await;
         assert_eq!(working.entry(U, D), None);
         assert!(store.load_pending_keyring_deletes().await.unwrap().is_empty());
+    }
+
+    /// A failed keyring delete for a session whose token was in pan.db is
+    /// queued too: a timed-out write may have left a copy in the keyring.
+    #[tokio::test]
+    async fn failed_delete_of_db_session_is_queued() {
+        let (store, _dir) = make_store().await;
+        store.save_access_token(U, D, "tok").await.unwrap();
+        let failing = FakeKeyring::leak(true);
+        delete(&store, failing, true, U, D).await.unwrap();
+        assert_eq!(store.load_pending_keyring_deletes().await.unwrap().len(), 1);
     }
 
     /// A pending delete must not remove a token saved again since.

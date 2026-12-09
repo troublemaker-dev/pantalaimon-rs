@@ -1628,6 +1628,25 @@ async fn test_logout_all_refused_when_user_unknown() {
     assert_eq!(resp.status(), 503);
 }
 
+/// Same for a single logout: if the token's session can't be identified,
+/// the logout is refused rather than forwarded, since its saved session
+/// could not be cleaned up afterwards.
+#[tokio::test]
+async fn test_logout_refused_when_session_unknown() {
+    let mock = MockServer::start().await;
+    let (_daemon, router, _dir) = make_daemon(&mock).await;
+    mount_whoami(&mock, ResponseTemplate::new(502), 2).await;
+    Mock::given(method("POST"))
+        .and(path("/_matrix/client/v3/logout"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+        .expect(0)
+        .mount(&mock)
+        .await;
+
+    let resp = router.oneshot(post("/_matrix/client/v3/logout", "syt_x")).await.unwrap();
+    assert_eq!(resp.status(), 503);
+}
+
 /// A legacy multi-device user whose newest device's token can't be read
 /// (keyring down) gets nothing restored, rather than the older device.
 #[tokio::test]

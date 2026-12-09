@@ -198,13 +198,36 @@ pub async fn login(
 
 /// `POST /_matrix/client/{r0,v3}/logout` — invalidates the calling device's
 /// session only.
+/// Look up the session a logout is for, before forwarding it. Once the
+/// upstream logout succeeds the token is dead and its session can no longer
+/// be identified to clean up, so an inconclusive lookup (whoami timed out or
+/// failed) is retried once and then refused with 503 rather than forwarded
+/// blind.
+async fn identify_for_logout(daemon: &ProxyDaemon, token: &str) -> Result<ClientLookup, Response> {
+    for _ in 0..2 {
+        match daemon.lookup_client(token).await {
+            ClientLookup::Unavailable { user_id: None } => continue,
+            found => return Ok(found),
+        }
+    }
+    warn!("Could not identify the session for a logout; refusing it");
+    Err(matrix_error(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "pantalaimon could not verify this session; try again",
+    ))
+}
+
 pub async fn logout(
     State(daemon): State<Arc<ProxyDaemon>>,
     req: Request,
 ) -> Result<Response, AppError> {
     let token = extract_token(&req);
     let client = match &token {
-        Some(tok) => daemon.resolve_client(tok).await,
+        Some(tok) => match identify_for_logout(&daemon, tok).await {
+            Ok(ClientLookup::Found(client)) => Some(client),
+            Ok(_) => None,
+            Err(resp) => return Ok(resp),
+        },
         None => None,
     };
 
@@ -247,28 +270,15 @@ pub async fn logout_all(
     // The user whose devices are being logged out. A second-device token
     // (`Unavailable` with a known user) still identifies the user, and
     // logout/all invalidates the served device's token too.
-    let mut user_id = None;
-    if let Some(tok) = &token {
-        // Once the upstream logout succeeds the token is dead and the user
-        // can't be identified any more, so don't forward blind: retry an
-        // inconclusive lookup once, then refuse.
-        for attempt in 0..2 {
-            match daemon.lookup_client(tok).await {
-                ClientLookup::Found(client) => user_id = Some(client.user_id.clone()),
-                ClientLookup::Unavailable { user_id: Some(u) } => user_id = Some(u),
-                ClientLookup::NotAuthenticated => {}
-                ClientLookup::Unavailable { user_id: None } if attempt == 0 => continue,
-                ClientLookup::Unavailable { user_id: None } => {
-                    warn!("Could not identify the user for logout/all; refusing it");
-                    return Ok(matrix_error(
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        "pantalaimon could not verify this session; try again",
-                    ));
-                }
-            }
-            break;
-        }
-    }
+    let user_id = match &token {
+        Some(tok) => match identify_for_logout(&daemon, tok).await {
+            Ok(ClientLookup::Found(client)) => Some(client.user_id.clone()),
+            Ok(ClientLookup::Unavailable { user_id }) => user_id,
+            Ok(ClientLookup::NotAuthenticated) => None,
+            Err(resp) => return Ok(resp),
+        },
+        None => None,
+    };
 
     let (status, resp_headers, resp_bytes) = forward_post(&daemon, req).await?;
 
