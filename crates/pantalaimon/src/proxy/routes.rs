@@ -49,6 +49,17 @@ pub fn extract_token(req: &Request) -> Option<String> {
     None
 }
 
+/// A Matrix-style JSON error response (`M_UNKNOWN`).
+fn matrix_error(status: StatusCode, message: &str) -> Response {
+    Response::builder()
+        .status(status)
+        .header("content-type", "application/json")
+        .body(Body::from(
+            serde_json::json!({"errcode": "M_UNKNOWN", "error": message}).to_string(),
+        ))
+        .unwrap()
+}
+
 // ---------------------------------------------------------------------------
 // Login
 // ---------------------------------------------------------------------------
@@ -147,7 +158,15 @@ pub async fn login(
 async fn purge_session(daemon: &ProxyDaemon, user_id: &str, device_id: &str) {
     info!(%user_id, %device_id, "Logout — purging session");
 
-    if let Err(e) = tokens::delete(&daemon.store, &tokens::OS_KEYRING, user_id, device_id).await {
+    if let Err(e) = tokens::delete(
+        &daemon.store,
+        &tokens::OS_KEYRING,
+        daemon.server_conf.use_keyring,
+        user_id,
+        device_id,
+    )
+    .await
+    {
         warn!(%user_id, %device_id, "Failed to delete access token: {e:#}");
     }
     let crypto_dir = crypto_store_dir(&daemon.data_dir, user_id, device_id);
@@ -174,6 +193,9 @@ pub async fn logout(
 
     if status.is_success() {
         if let Some(client) = client {
+            if let Some(tok) = &token {
+                daemon.settle_token(tok).await;
+            }
             daemon.remove_client(&client.user_id);
             purge_session(&daemon, &client.user_id, &client.device_id).await;
         }
@@ -198,6 +220,9 @@ pub async fn logout_all(
 
     if status.is_success() {
         if let Some(client) = client {
+            if let Some(tok) = &token {
+                daemon.settle_token(tok).await;
+            }
             let user_id = client.user_id.clone();
             daemon.remove_client(&user_id);
 
@@ -448,17 +473,10 @@ pub async fn send_message(
             // rather than risk sending plaintext into an encrypted room.
             ClientLookup::Unavailable => {
                 warn!(%room_id, "No encryption session for this token, refusing to send");
-                return Ok(Response::builder()
-                    .status(StatusCode::SERVICE_UNAVAILABLE)
-                    .header("content-type", "application/json")
-                    .body(Body::from(
-                        serde_json::json!({
-                            "errcode": "M_UNKNOWN",
-                            "error": "pantalaimon could not set up encryption for this session; message not sent",
-                        })
-                        .to_string(),
-                    ))
-                    .unwrap());
+                return Ok(matrix_error(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "pantalaimon could not set up encryption for this session; message not sent",
+                ));
             }
         };
         if let Some(client) = client {
@@ -596,19 +614,34 @@ pub async fn upload(
     let body_bytes: Bytes =
         axum::body::to_bytes(body, 100 * 1024 * 1024).await.map_err(|_| AppError::Body)?;
 
-    // Encrypt only for authenticated users we know about.
-    // `token_to_user` is the O(1) cache; no async call needed here.
-    let is_known = token
-        .as_deref()
-        .map(|t| daemon.is_known_token(t))
-        .unwrap_or(false);
+    // Encrypt for every session pantalaimon manages. Same rule as
+    // `send_message`: a valid-looking token with no client to encrypt for
+    // is refused, never uploaded as plaintext.
+    let encrypt = match &token {
+        None => false,
+        Some(tok) => match daemon.lookup_client(tok).await {
+            ClientLookup::Found(_) => true,
+            // Invalid token: forward and let the homeserver reject it.
+            ClientLookup::NotAuthenticated => false,
+            ClientLookup::Unavailable => {
+                warn!("No encryption session for this token, refusing upload");
+                return Ok(matrix_error(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "pantalaimon could not set up encryption for this session; upload refused",
+                ));
+            }
+        },
+    };
 
-    let (upload_bytes, enc_info) = if is_known && !body_bytes.is_empty() {
+    let (upload_bytes, enc_info) = if encrypt && !body_bytes.is_empty() {
         match crate::client::PanClient::encrypt_attachment(body_bytes.clone()).await {
             Ok((cipher, info)) => (cipher, Some(info)),
             Err(e) => {
-                warn!("Failed to encrypt attachment: {e}");
-                (body_bytes, None)
+                warn!("Failed to encrypt attachment, refusing upload: {e}");
+                return Ok(matrix_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    &format!("Failed to encrypt attachment: {e}"),
+                ));
             }
         }
     } else {

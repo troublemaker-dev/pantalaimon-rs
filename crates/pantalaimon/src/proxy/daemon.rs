@@ -139,11 +139,6 @@ impl ProxyDaemon {
         Some(client)
     }
 
-    /// Return true if `token` belongs to a user we already track.
-    pub fn is_known_token(&self, token: &str) -> bool {
-        self.token_to_user.contains_key(token)
-    }
-
     /// Find the `PanClient` that owns `token`, or `None`. See
     /// [`lookup_client`](Self::lookup_client) for callers that must tell an
     /// invalid token apart from a client that could not be set up.
@@ -189,6 +184,17 @@ impl ProxyDaemon {
         // (one reference held here, one by the map).
         self.resolving.remove_if(token, |_, l| Arc::strong_count(l) <= 2);
         result
+    }
+
+    /// Wait until no lookup for `token` is in progress, including the
+    /// session save that follows an auto-create. Logout calls this before
+    /// deleting the saved session, so a save that is still running cannot
+    /// write it back afterwards.
+    pub async fn settle_token(&self, token: &str) {
+        let lock = self.resolving.get(token).map(|l| l.clone());
+        if let Some(lock) = lock {
+            drop(lock.lock().await);
+        }
     }
 
     /// Slow path of [`lookup_client`](Self::lookup_client). Call only while
@@ -270,31 +276,29 @@ impl ProxyDaemon {
             }
         };
         client.clone().start_sync().await;
+        // Register before persisting: other requests with this token find
+        // the client right away instead of waiting on a slow keyring write.
         self.register_client(client.clone());
 
-        // Persist in the background: a keyring write can take up to its
-        // timeout, and nothing about serving this session depends on it.
-        let store = self.store.clone();
-        let server_name = self.name.clone();
-        let use_keyring = self.server_conf.use_keyring;
-        let token = token.to_owned();
-        tokio::spawn(async move {
-            if let Err(e) = crate::tokens::save(
-                &store,
-                &crate::tokens::OS_KEYRING,
-                use_keyring,
-                &user_id,
-                &device_id,
-                &token,
-            )
-            .await
-            {
-                warn!(%user_id, "Failed to save access token: {e:#}");
-            }
-            if let Err(e) = store.save_server_user(&server_name, &user_id).await {
-                warn!(%user_id, "save_server_user: {e}");
-            }
-        });
+        // Persist while still holding the token's `resolving` lock, so a
+        // logout can wait for it (see `settle_token`). Doing this in a
+        // detached task let a slow save land after logout's delete and
+        // resurrect the session.
+        if let Err(e) = crate::tokens::save(
+            &self.store,
+            &crate::tokens::OS_KEYRING,
+            self.server_conf.use_keyring,
+            &user_id,
+            &device_id,
+            token,
+        )
+        .await
+        {
+            warn!(%user_id, "Failed to save access token: {e:#}");
+        }
+        if let Err(e) = self.store.save_server_user(&self.name, &user_id).await {
+            warn!(%user_id, "save_server_user: {e}");
+        }
 
         ClientLookup::Found(client)
     }

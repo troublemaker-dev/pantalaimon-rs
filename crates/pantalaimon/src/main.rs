@@ -73,8 +73,19 @@ impl From<LogLevelArg> for tracing::Level {
 // Entry point
 // ---------------------------------------------------------------------------
 
-#[tokio::main]
-async fn main() -> Result<()> {
+/// How long shutdown waits for blocking tasks. A keyring call stuck on an
+/// unanswered unlock prompt never finishes, and dropping the runtime
+/// normally waits for it indefinitely.
+const SHUTDOWN_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
+
+fn main() -> Result<()> {
+    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
+    let result = runtime.block_on(run());
+    runtime.shutdown_timeout(SHUTDOWN_GRACE);
+    result
+}
+
+async fn run() -> Result<()> {
     let cli = Cli::parse();
 
     // Config file

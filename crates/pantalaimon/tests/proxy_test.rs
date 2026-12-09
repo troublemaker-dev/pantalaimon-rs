@@ -376,10 +376,19 @@ async fn test_send_unencrypted_room_forwarded_plaintext() {
     assert_eq!(body["event_id"], "$ev1:h");
 }
 
-/// Upload from an unknown token is forwarded unchanged (no AES encryption applied).
+/// Upload with a token the homeserver rejects is forwarded unchanged (no
+/// AES encryption applied), so the client sees the homeserver's own error.
+/// A token pantalaimon cannot check is refused instead; see
+/// `test_upload_fails_closed_when_client_unavailable`.
 #[tokio::test]
 async fn test_upload_unknown_token_not_encrypted() {
     let mock = MockServer::start().await;
+    mount_whoami(
+        &mock,
+        ResponseTemplate::new(401).set_body_json(json!({"errcode": "M_UNKNOWN_TOKEN"})),
+        1,
+    )
+    .await;
     Mock::given(method("POST"))
         .and(path("/_matrix/media/v3/upload"))
         .respond_with(
@@ -1024,4 +1033,90 @@ async fn test_send_with_rejected_token_forwarded() {
     let resp = router.oneshot(send_request("syt_bad")).await.unwrap();
     assert_eq!(resp.status(), 401);
     assert_eq!(body_json(resp).await["errcode"], "M_UNKNOWN_TOKEN");
+}
+
+fn upload_request(token: &str) -> Request<Body> {
+    Request::builder()
+        .method("POST")
+        .uri("/_matrix/media/v3/upload?filename=secret.txt")
+        .header("Authorization", format!("Bearer {token}"))
+        .header("content-type", "text/plain")
+        .body(Body::from("attachment plaintext"))
+        .unwrap()
+}
+
+/// Upload follows the send rule: no client for a valid-looking token means
+/// the upload is refused, not sent to the homeserver unencrypted.
+#[tokio::test]
+async fn test_upload_fails_closed_when_client_unavailable() {
+    let mock = MockServer::start().await;
+    mount_whoami(&mock, ResponseTemplate::new(502), 1).await;
+    Mock::given(method("POST"))
+        .and(path("/_matrix/media/v3/upload"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"content_uri": "mxc://h/leak"})))
+        .expect(0)
+        .mount(&mock)
+        .await;
+
+    let (_daemon, router, _dir) = make_daemon(&mock).await;
+    let resp = router.oneshot(upload_request("syt_resumed")).await.unwrap();
+    assert_eq!(resp.status(), 503);
+}
+
+/// A resumed session's first upload auto-creates its client and is
+/// encrypted (previously only tokens already in the cache were encrypted).
+#[tokio::test]
+async fn test_upload_from_resumed_session_is_encrypted() {
+    let mock = MockServer::start().await;
+    mount_crypto_noise(&mock).await;
+    mount_whoami(&mock, whoami_ok(), 1).await;
+    Mock::given(method("POST"))
+        .and(path("/_matrix/media/v3/upload"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"content_uri": "mxc://h/abc"})))
+        .expect(1)
+        .mount(&mock)
+        .await;
+
+    let (_daemon, router, _dir) = make_daemon(&mock).await;
+    let resp = router.oneshot(upload_request("syt_resumed")).await.unwrap();
+    assert_eq!(resp.status(), 200);
+
+    let uploads: Vec<_> = mock
+        .received_requests()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|r| r.url.path() == "/_matrix/media/v3/upload")
+        .collect();
+    assert_eq!(uploads.len(), 1);
+    assert_ne!(uploads[0].body, b"attachment plaintext", "upload was not encrypted");
+}
+
+/// Logout as the first request of a resumed session auto-creates the
+/// client (saving the session) and then purges it. The save must not land
+/// after the purge and bring the session back.
+#[tokio::test]
+async fn test_logout_as_first_request_leaves_no_saved_session() {
+    let mock = MockServer::start().await;
+    mount_crypto_noise(&mock).await;
+    mount_whoami(&mock, whoami_ok(), 1).await;
+    Mock::given(method("POST"))
+        .and(path("/_matrix/client/v3/logout"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+        .mount(&mock)
+        .await;
+
+    let (daemon, router, _dir) = make_daemon(&mock).await;
+    let req = Request::builder()
+        .method("POST")
+        .uri("/_matrix/client/v3/logout")
+        .header("Authorization", "Bearer syt_resumed")
+        .body(Body::from("{}"))
+        .unwrap();
+    let resp = router.oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), 200);
+
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(daemon.store.load_access_token("@alice:localhost", "DEVICE1").await.unwrap().is_none());
+    assert!(daemon.store.load_session_tokens("test").await.unwrap().is_empty());
 }

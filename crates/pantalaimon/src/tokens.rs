@@ -29,7 +29,7 @@ use std::{
 use anyhow::{bail, Context, Result};
 use keyring_core::{CredentialStore, Entry};
 use tokio::task::spawn_blocking;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use crate::store::PanStore;
 
@@ -81,6 +81,9 @@ pub struct OsKeyring {
 
 enum StoreState {
     Unopened,
+    /// Another thread is opening the store. The mutex is not held while
+    /// opening, since that can block (D-Bus activation that never answers).
+    Opening,
     Open(Arc<CredentialStore>),
     Failed { at: Instant, error: String },
 }
@@ -93,15 +96,27 @@ impl OsKeyring {
     }
 
     fn store(&self) -> Result<Arc<CredentialStore>> {
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        match &*state {
-            StoreState::Open(store) => return Ok(store.clone()),
-            StoreState::Failed { at, error } if at.elapsed() < STORE_RETRY_INTERVAL => {
-                bail!("OS keyring unavailable: {error}")
+        {
+            let mut state = self.lock_state();
+            match &*state {
+                StoreState::Open(store) => return Ok(store.clone()),
+                StoreState::Opening => bail!("OS keyring unavailable: still opening"),
+                StoreState::Failed { at, error } if at.elapsed() < STORE_RETRY_INTERVAL => {
+                    bail!("OS keyring unavailable: {error}")
+                }
+                StoreState::Unopened | StoreState::Failed { .. } => {}
             }
-            _ => {}
+            *state = StoreState::Opening;
         }
-        match (self.open)() {
+
+        // If this hangs, the state stays Opening and every other caller
+        // fails fast instead of queueing behind it. No new open is started
+        // while one is outstanding, so a hung open leaks one thread, not
+        // one per retry.
+        let opened = (self.open)();
+
+        let mut state = self.lock_state();
+        match opened {
             Ok(store) => {
                 *state = StoreState::Open(store.clone());
                 Ok(store)
@@ -112,6 +127,10 @@ impl OsKeyring {
                 bail!("OS keyring unavailable: {error}")
             }
         }
+    }
+
+    fn lock_state(&self) -> std::sync::MutexGuard<'_, StoreState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     fn entry(&self, key: &str) -> Result<Entry> {
@@ -321,17 +340,23 @@ pub async fn resolve(
     }
 }
 
-/// Forget the access token for `(user_id, device_id)`: the DB row, and the
-/// keyring entry if the token was kept there.
+/// Forget the access token for `(user_id, device_id)`: the DB row and any
+/// keyring entry.
 ///
-/// An empty DB token is the only sign that the token is in the keyring;
-/// a token in the DB row means the keyring was off or unavailable, so the
-/// keyring is not touched (and a missing Secret Service is not an error).
-/// A keyring delete failure is logged, not returned: the session is gone
-/// from pan.db either way, so it will not be restored.
+/// An empty DB token means the token is in the keyring, and failing to
+/// delete it is logged as a warning. With `UseKeyring` on, the keyring is
+/// also cleaned when the row holds the token: a keyring write that timed
+/// out may still have completed afterwards and left a copy there. That
+/// delete is best-effort and its failure is only logged at debug level,
+/// since a missing Secret Service is the usual reason the token was in the
+/// DB in the first place.
+///
+/// Keyring failures are not returned: the session is gone from pan.db
+/// either way, so it will not be restored.
 pub async fn delete(
     store: &PanStore,
     ks: &'static dyn SecretStore,
+    use_keyring: bool,
     user_id: &str,
     device_id: &str,
 ) -> Result<()> {
@@ -339,12 +364,16 @@ pub async fn delete(
 
     store.delete_access_token(user_id, device_id).await?;
 
-    if in_keyring {
+    if in_keyring || use_keyring {
         if let Err(e) = ks_delete(ks, entry_key(user_id, device_id)).await {
-            warn!(
-                %user_id, %device_id,
-                "Session removed, but its keyring entry could not be deleted: {e:#}"
-            );
+            if in_keyring {
+                warn!(
+                    %user_id, %device_id,
+                    "Session removed, but its keyring entry could not be deleted: {e:#}"
+                );
+            } else {
+                debug!(%user_id, %device_id, "No keyring entry removed: {e:#}");
+            }
         }
     }
     Ok(())
@@ -519,7 +548,7 @@ mod tests {
         let (store, _dir) = make_store().await;
         let ks = FakeKeyring::leak(false);
         save(&store, ks, true, U, D, "tok").await.unwrap();
-        delete(&store, ks, U, D).await.unwrap();
+        delete(&store, ks, true, U, D).await.unwrap();
         assert_eq!(db_token(&store).await, None);
         assert_eq!(ks.entry(U, D), None);
     }
@@ -530,7 +559,7 @@ mod tests {
         let ks = FakeKeyring::leak(false);
         save(&store, ks, true, U, D, "tok").await.unwrap();
         // UseKeyring now off, but the row still says the token is in the keyring.
-        delete(&store, ks, U, D).await.unwrap();
+        delete(&store, ks, false, U, D).await.unwrap();
         assert_eq!(db_token(&store).await, None);
         assert_eq!(ks.entry(U, D), None);
     }
@@ -541,18 +570,31 @@ mod tests {
         // A failing keyring proves it is never called.
         let ks = FakeKeyring::leak(true);
         save(&store, ks, false, U, D, "tok").await.unwrap();
-        delete(&store, ks, U, D).await.unwrap();
+        delete(&store, ks, false, U, D).await.unwrap();
         assert_eq!(db_token(&store).await, None);
     }
 
     #[tokio::test]
-    async fn delete_after_keyring_fallback_does_not_touch_keyring() {
+    async fn delete_after_keyring_fallback_succeeds_without_keyring() {
         let (store, _dir) = make_store().await;
         // UseKeyring = True but no keyring: token falls back to pan.db.
         let ks = FakeKeyring::leak(true);
         save(&store, ks, true, U, D, "tok").await.unwrap();
-        delete(&store, ks, U, D).await.unwrap();
+        delete(&store, ks, true, U, D).await.unwrap();
         assert_eq!(db_token(&store).await, None);
+    }
+
+    #[tokio::test]
+    async fn delete_removes_keyring_copy_left_by_timed_out_write() {
+        let (store, _dir) = make_store().await;
+        let ks = FakeKeyring::leak(false);
+        // save() fell back to pan.db after a timeout, but the keyring write
+        // went through later: both hold the token.
+        store.save_access_token(U, D, "tok").await.unwrap();
+        ks.set(&entry_key(U, D), "tok").unwrap();
+        delete(&store, ks, true, U, D).await.unwrap();
+        assert_eq!(db_token(&store).await, None);
+        assert_eq!(ks.entry(U, D), None);
     }
 
     #[tokio::test]
@@ -561,7 +603,7 @@ mod tests {
         let ks = FakeKeyring::leak(false);
         save(&store, ks, true, U, D, "tok").await.unwrap();
         let failing = FakeKeyring::leak(true);
-        delete(&store, failing, U, D).await.unwrap();
+        delete(&store, failing, true, U, D).await.unwrap();
         assert_eq!(db_token(&store).await, None);
     }
 
@@ -623,5 +665,27 @@ mod tests {
         // The opened store is kept.
         ks.delete("k").unwrap();
         assert_eq!(OPENS.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn os_keyring_fails_fast_while_store_open_hangs() {
+        // Opening blocks, like Secret Service D-Bus activation that never
+        // answers. Other callers must not queue behind it.
+        fn open() -> keyring_core::Result<Arc<CredentialStore>> {
+            std::thread::sleep(Duration::from_millis(500));
+            Ok(keyring_core::mock::Store::new()?)
+        }
+        static KS: OsKeyring = OsKeyring::new(open);
+
+        let opener = std::thread::spawn(|| KS.set("k", "v"));
+        std::thread::sleep(Duration::from_millis(50));
+
+        let started = Instant::now();
+        let err = KS.set("k", "v").unwrap_err().to_string();
+        assert!(err.contains("still opening"), "{err}");
+        assert!(started.elapsed() < Duration::from_millis(100), "caller waited for the open");
+
+        opener.join().unwrap().unwrap();
+        KS.set("k", "v").unwrap();
     }
 }
