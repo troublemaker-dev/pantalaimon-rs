@@ -81,9 +81,21 @@ Place it at `~/.config/pantalaimon/pantalaimon.conf` or pass `-c /path/to/pantal
 | `ListenAddress` | `localhost` | Address pantalaimon listens on |
 | `ListenPort` | `8009` | Port pantalaimon listens on |
 | `UseSSL` | `True` | Whether the upstream homeserver uses HTTPS |
-| `UseKeyring` | `True` | Store access tokens in the OS keyring; set `False` in containers |
+| `UseKeyring` | `True` | Store access tokens in the OS keyring instead of `pan.db`; set `False` in containers. See [Access tokens](#access-tokens) |
 | `IgnoreVerification` | `False` | Skip the unverified-device check on send; useful for bots |
 | `DropOldKeys` | `False` | Prune old inbound Megolm sessions on startup |
+
+### Access tokens
+
+pantalaimon saves each session's access token so it can restore the session after a restart.
+
+With `UseKeyring = True` the token goes into the OS keyring: Keychain on macOS, Credential Manager on Windows, and the Secret Service (GNOME Keyring, KWallet) on Linux. `pan.db` keeps only a placeholder row for the session. If the keyring write fails, for example on a headless Linux host with no Secret Service running, pantalaimon logs a warning and stores the token in `pan.db` instead.
+
+With `UseKeyring = False` the token is stored in plain text in `pan.db`, so protect the data directory accordingly.
+
+At startup pantalaimon moves each saved token to wherever the current setting says it belongs. Changing `UseKeyring` therefore does not log anyone out. Tokens saved in `pan.db` by earlier versions move into the keyring on the first start with `UseKeyring = True`.
+
+> Versions up to 0.11.0 never wrote to the real OS keyring, even with `UseKeyring = True`; tokens were always in `pan.db`. The first start after upgrading moves them.
 
 ### Container config
 

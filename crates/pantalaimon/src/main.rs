@@ -14,14 +14,12 @@ mod error;
 mod messages;
 mod proxy;
 mod store;
+mod tokens;
 
 use client::PanClient;
 use config::read_config;
 use messages::{DaemonToUi, UiToDaemon};
-use proxy::{
-    daemon::ProxyDaemon,
-    routes::{load_from_keyring, save_to_keyring},
-};
+use proxy::daemon::ProxyDaemon;
 use store::PanStore;
 
 // ---------------------------------------------------------------------------
@@ -141,21 +139,18 @@ async fn main() -> Result<()> {
         }
 
         for (user_id, device_id, db_token) in sessions {
-            let token = if server_conf.use_keyring {
-                load_from_keyring(&user_id, &device_id).unwrap_or(db_token.clone())
-            } else {
-                db_token.clone()
+            let Some(token) = tokens::resolve(
+                &store,
+                &tokens::OS_KEYRING,
+                server_conf.use_keyring,
+                &user_id,
+                &device_id,
+                &db_token,
+            )
+            .await
+            else {
+                continue;
             };
-
-            if server_conf.use_keyring && token != db_token {
-                if let Err(e) = store.save_access_token(&user_id, &device_id, &token).await {
-                    warn!(%user_id, "Failed to refresh DB token from keyring: {e}");
-                }
-            }
-
-            if server_conf.use_keyring {
-                save_to_keyring(&user_id, &device_id, &token);
-            }
 
             info!(%user_id, %device_id, server = %server_name, "Restored session");
 

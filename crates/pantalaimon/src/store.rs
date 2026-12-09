@@ -326,8 +326,8 @@ impl PanStore {
     }
 
     /// Load (user_id, device_id, db_token) for every user belonging to
-    /// `server_name`.  The caller should prefer keyring over `db_token` when
-    /// `UseKeyring = true`.
+    /// `server_name`.  `db_token` is empty when the token is kept in the OS
+    /// keyring; resolve it with `tokens::resolve`.
     pub async fn load_session_tokens(
         &self,
         server_name: &str,

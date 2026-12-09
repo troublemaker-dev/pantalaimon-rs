@@ -178,8 +178,17 @@ impl ProxyDaemon {
         // restart restores it properly without this whoami call.
         info!(%user_id, %device_id, "auto-creating PanClient for resumed session");
 
-        if let Err(e) = self.store.save_access_token(&user_id, &device_id, token).await {
-            warn!(%user_id, "save_access_token: {e}");
+        if let Err(e) = crate::tokens::save(
+            &self.store,
+            &crate::tokens::OS_KEYRING,
+            self.server_conf.use_keyring,
+            &user_id,
+            &device_id,
+            token,
+        )
+        .await
+        {
+            warn!(%user_id, "Failed to save access token: {e:#}");
         }
         if let Err(e) = self.store.save_server_user(&self.name, &user_id).await {
             warn!(%user_id, "save_server_user: {e}");

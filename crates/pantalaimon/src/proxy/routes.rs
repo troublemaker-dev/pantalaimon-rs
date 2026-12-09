@@ -18,6 +18,7 @@ use crate::{
     client::{crypto_store_dir, PanClient},
     error::AppError,
     proxy::daemon::ProxyDaemon,
+    tokens,
 };
 
 // ---------------------------------------------------------------------------
@@ -46,39 +47,6 @@ pub fn extract_token(req: &Request) -> Option<String> {
     }
 
     None
-}
-
-// ---------------------------------------------------------------------------
-// Keyring helpers (best-effort; failures are logged, not fatal)
-// ---------------------------------------------------------------------------
-
-fn keyring_key(user_id: &str, device_id: &str) -> String {
-    format!("{user_id}:{device_id}")
-}
-
-pub fn save_to_keyring(user_id: &str, device_id: &str, token: &str) {
-    let key = keyring_key(user_id, device_id);
-    match keyring::Entry::new("pantalaimon", &key).and_then(|e| e.set_password(token)) {
-        Ok(_) => {}
-        Err(e) => warn!(%user_id, "Keyring write failed: {e}"),
-    }
-}
-
-pub fn load_from_keyring(user_id: &str, device_id: &str) -> Option<String> {
-    let key = keyring_key(user_id, device_id);
-    keyring::Entry::new("pantalaimon", &key)
-        .ok()
-        .and_then(|e| e.get_password().ok())
-}
-
-pub fn delete_from_keyring(user_id: &str, device_id: &str) {
-    let key = keyring_key(user_id, device_id);
-    match keyring::Entry::new("pantalaimon", &key).and_then(|e| e.delete_credential()) {
-        Ok(_) => {}
-        // Nothing to delete is fine (e.g. UseKeyring was off at login time).
-        Err(keyring::Error::NoEntry) => {}
-        Err(e) => warn!(%user_id, "Keyring delete failed: {e}"),
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -122,22 +90,23 @@ pub async fn login(
             Ok(lr) => {
                 info!(user_id = %lr.user_id, device_id = %lr.device_id, "Login captured");
 
-                if let Err(e) = daemon
-                    .store
-                    .save_access_token(&lr.user_id, &lr.device_id, &lr.access_token)
-                    .await
+                if let Err(e) = tokens::save(
+                    &daemon.store,
+                    &tokens::OS_KEYRING,
+                    daemon.server_conf.use_keyring,
+                    &lr.user_id,
+                    &lr.device_id,
+                    &lr.access_token,
+                )
+                .await
                 {
-                    warn!("Failed to save access token to DB: {e}");
+                    warn!("Failed to save access token: {e:#}");
                 }
 
                 if let Err(e) =
                     daemon.store.save_server_user(&daemon.name, &lr.user_id).await
                 {
                     warn!("Failed to save server user to DB: {e}");
-                }
-
-                if daemon.server_conf.use_keyring {
-                    save_to_keyring(&lr.user_id, &lr.device_id, &lr.access_token);
                 }
 
                 match PanClient::new(
@@ -178,11 +147,8 @@ pub async fn login(
 async fn purge_session(daemon: &ProxyDaemon, user_id: &str, device_id: &str) {
     info!(%user_id, %device_id, "Logout — purging session");
 
-    if let Err(e) = daemon.store.delete_access_token(user_id, device_id).await {
-        warn!(%user_id, %device_id, "delete_access_token: {e}");
-    }
-    if daemon.server_conf.use_keyring {
-        delete_from_keyring(user_id, device_id);
+    if let Err(e) = tokens::delete(&daemon.store, &tokens::OS_KEYRING, user_id, device_id).await {
+        warn!(%user_id, %device_id, "Failed to delete access token: {e:#}");
     }
     let crypto_dir = crypto_store_dir(&daemon.data_dir, user_id, device_id);
     if let Err(e) = tokio::fs::remove_dir_all(&crypto_dir).await {

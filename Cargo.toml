@@ -23,7 +23,7 @@ anyhow = "1"
 thiserror = "2"
 clap = { version = "4", features = ["derive"] }
 rusqlite = "0.41"
-keyring = "3"
+keyring = "4"
 configparser = "3"
 dashmap = "6"
 bytes = "1"

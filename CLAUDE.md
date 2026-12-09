@@ -75,7 +75,8 @@ crates/
         server.rs   — DbusServer: zbus ControlIface + DevicesIface
         mod.rs
       messages.rs   — DaemonToUi / UiToDaemon enums
-      store.rs      — PanStore: SQLite via sqlx (tokens, media keys)
+      store.rs      — PanStore: SQLite via rusqlite (tokens, media keys)
+      tokens.rs     — access-token persistence: pan.db vs OS keyring, startup migration
       error.rs      — AppError
       lib.rs
   panctl/        — panctl binary (clap CLI + zbus client)
@@ -141,18 +142,20 @@ INI format, `[Default]` section + one section per server. Key options:
 | `ListenAddress` | `localhost` | Use `0.0.0.0` in containers |
 | `ListenPort` | `8009` | |
 | `UseSSL` / `SSL` | `True` | Whether upstream uses HTTPS |
-| `UseKeyring` | `True` | Set `False` in containers |
+| `UseKeyring` | `True` | Token in OS keyring, `pan.db` row holds `""`; falls back to `pan.db` if the keyring write fails. Set `False` in containers |
 | `IgnoreVerification` | `False` | Skip unverified-device check |
 | `Tofu` | `False` | Trust-on-first-use: auto-trust a user's devices the first time seen; new devices added later, or a key that no longer matches, still require manual verification. No effect if `IgnoreVerification = True` |
 | `DropOldKeys` | `False` | Prune duplicate Megolm sessions on startup |
 
 ### Store
 
-`PanStore` uses sqlx + SQLite. Tables:
-- `pan_server_user` — which users belong to which server
-- `pan_access_token` — tokens when `UseKeyring = False`
-- `pan_media_info` — media encryption keys keyed by `(server, mxc_server, mxc_path)`
-- `pan_upload_info` — filename + mimetype for uploaded media
+`PanStore` uses rusqlite, pinned to the version `matrix-sdk-sqlite` uses (both link `libsqlite3-sys`, so they can't differ). Table names match the Python pantalaimon's peewee schema:
+- `servers`, `serverusers` — which users belong to which server
+- `accesstokens` — one row per session; this is how sessions are enumerated at startup. `token` is the access token, or `""` when the token is in the OS keyring. Go through `tokens.rs` (`save`/`resolve`/`delete`), not the store methods directly, so the keyring stays in sync
+- `pansynctokens`, `panfetchertasks` — sync state
+- `panmediainfo` — media encryption keys keyed by `(server, mxc_server, mxc_path)`
+- `panuploadinfo` — filename + mimetype for uploaded media
+- `pantofudevices` — TOFU-pinned device keys
 - `schema_version` — migration tracking
 
 Crypto state (Olm/Megolm sessions, device keys, verification state) is stored separately per user in `matrix-sdk-sqlite` (`SqliteCryptoStore`) under `<data_dir>/crypto-<user>_<device>/`.
