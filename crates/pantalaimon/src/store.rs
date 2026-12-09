@@ -156,6 +156,12 @@ impl PanStore {
                     UNIQUE(server_id, content_uri)
                 );
 
+                CREATE TABLE IF NOT EXISTS pendingkeyringdeletes (
+                    user_id   TEXT NOT NULL,
+                    device_id TEXT NOT NULL,
+                    PRIMARY KEY (user_id, device_id)
+                );
+
                 CREATE TABLE IF NOT EXISTS pantofudevices (
                     id          INTEGER PRIMARY KEY AUTOINCREMENT,
                     server_id   INTEGER NOT NULL
@@ -291,6 +297,49 @@ impl PanStore {
     /// Remove one `(user_id, device_id)` session — called on logout so a
     /// dead access token isn't restored (and retried against the
     /// homeserver) on the next daemon startup.
+    /// Remember that the keyring entry for `(user_id, device_id)` still has
+    /// to be deleted (its session row is gone; see `tokens::delete`).
+    pub async fn add_pending_keyring_delete(&self, user_id: &str, device_id: &str) -> Result<()> {
+        self.exec_user_device(
+            "INSERT OR IGNORE INTO pendingkeyringdeletes (user_id, device_id) VALUES (?1, ?2)",
+            user_id,
+            device_id,
+        )
+        .await
+    }
+
+    pub async fn remove_pending_keyring_delete(&self, user_id: &str, device_id: &str) -> Result<()> {
+        self.exec_user_device(
+            "DELETE FROM pendingkeyringdeletes WHERE user_id=?1 AND device_id=?2",
+            user_id,
+            device_id,
+        )
+        .await
+    }
+
+    pub async fn load_pending_keyring_deletes(&self) -> Result<Vec<(String, String)>> {
+        let conn = self.conn.clone();
+        spawn_blocking(move || -> Result<Vec<(String, String)>> {
+            let db = conn.lock().unwrap();
+            let mut stmt = db.prepare("SELECT user_id, device_id FROM pendingkeyringdeletes")?;
+            let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
+        })
+        .await
+        .context("spawn_blocking panicked")?
+    }
+
+    async fn exec_user_device(&self, sql: &'static str, user_id: &str, device_id: &str) -> Result<()> {
+        let conn = self.conn.clone();
+        let (user_id, device_id) = (user_id.to_owned(), device_id.to_owned());
+        spawn_blocking(move || -> Result<()> {
+            conn.lock().unwrap().execute(sql, params![user_id, device_id])?;
+            Ok(())
+        })
+        .await
+        .context("spawn_blocking panicked")?
+    }
+
     pub async fn delete_access_token(&self, user_id: &str, device_id: &str) -> Result<()> {
         let conn = self.conn.clone();
         let (user_id, device_id) = (user_id.to_owned(), device_id.to_owned());
@@ -326,8 +375,9 @@ impl PanStore {
     }
 
     /// Load (user_id, device_id, db_token) for every user belonging to
-    /// `server_name`.  The caller should prefer keyring over `db_token` when
-    /// `UseKeyring = true`.
+    /// `server_name`, oldest session first (by rowid; a token update keeps
+    /// the row, so this is the order sessions were first saved).  `db_token` is empty when the token is kept in the OS
+    /// keyring; resolve it with `tokens::resolve`.
     pub async fn load_session_tokens(
         &self,
         server_name: &str,
@@ -341,7 +391,8 @@ impl PanStore {
                  FROM accesstokens at
                  JOIN serverusers su ON su.user_id = at.user_id
                  JOIN servers s ON s.id = su.server_id
-                 WHERE s.name = ?1",
+                 WHERE s.name = ?1
+                 ORDER BY at.rowid",
             )?;
             let rows = stmt.query_map(params![server_name], |r| {
                 Ok((

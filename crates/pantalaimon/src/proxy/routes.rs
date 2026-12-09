@@ -15,9 +15,10 @@ use tracing::{debug, info, warn};
 use crate::store::MediaInfo;
 
 use crate::{
-    client::{crypto_store_dir, PanClient},
+    client::PanClient,
     error::AppError,
-    proxy::daemon::ProxyDaemon,
+    proxy::daemon::{ClientLookup, ProxyDaemon},
+    tokens,
 };
 
 // ---------------------------------------------------------------------------
@@ -48,37 +49,15 @@ pub fn extract_token(req: &Request) -> Option<String> {
     None
 }
 
-// ---------------------------------------------------------------------------
-// Keyring helpers (best-effort; failures are logged, not fatal)
-// ---------------------------------------------------------------------------
-
-fn keyring_key(user_id: &str, device_id: &str) -> String {
-    format!("{user_id}:{device_id}")
-}
-
-pub fn save_to_keyring(user_id: &str, device_id: &str, token: &str) {
-    let key = keyring_key(user_id, device_id);
-    match keyring::Entry::new("pantalaimon", &key).and_then(|e| e.set_password(token)) {
-        Ok(_) => {}
-        Err(e) => warn!(%user_id, "Keyring write failed: {e}"),
-    }
-}
-
-pub fn load_from_keyring(user_id: &str, device_id: &str) -> Option<String> {
-    let key = keyring_key(user_id, device_id);
-    keyring::Entry::new("pantalaimon", &key)
-        .ok()
-        .and_then(|e| e.get_password().ok())
-}
-
-pub fn delete_from_keyring(user_id: &str, device_id: &str) {
-    let key = keyring_key(user_id, device_id);
-    match keyring::Entry::new("pantalaimon", &key).and_then(|e| e.delete_credential()) {
-        Ok(_) => {}
-        // Nothing to delete is fine (e.g. UseKeyring was off at login time).
-        Err(keyring::Error::NoEntry) => {}
-        Err(e) => warn!(%user_id, "Keyring delete failed: {e}"),
-    }
+/// A Matrix-style JSON error response (`M_UNKNOWN`).
+fn matrix_error(status: StatusCode, message: &str) -> Response {
+    Response::builder()
+        .status(status)
+        .header("content-type", "application/json")
+        .body(Body::from(
+            serde_json::json!({"errcode": "M_UNKNOWN", "error": message}).to_string(),
+        ))
+        .unwrap()
 }
 
 // ---------------------------------------------------------------------------
@@ -90,6 +69,81 @@ struct LoginResponse {
     user_id: String,
     device_id: String,
     access_token: String,
+}
+
+/// Everything pantalaimon does after a successful upstream login: replace
+/// the user's saved session and served client with this device's.
+async fn finish_login(daemon: Arc<ProxyDaemon>, lr: LoginResponse) {
+    let _user = daemon.lock_user(&lr.user_id).await;
+
+    // pantalaimon serves one device per user, and this login
+    // replaces whichever device it served before. Drop the old
+    // device's saved token so a restart can't restore it in
+    // place of this one. Its crypto store is kept: that device
+    // may still be logged in upstream.
+    daemon
+        .purge_other_sessions(&lr.user_id, Some(&lr.device_id), false)
+        .await;
+
+    if let Err(e) = tokens::save(
+        &daemon.store,
+        &tokens::OS_KEYRING,
+        daemon.server_conf.use_keyring,
+        &lr.user_id,
+        &lr.device_id,
+        &lr.access_token,
+    )
+    .await
+    {
+        warn!("Failed to save access token: {e:#}");
+    }
+
+    if let Err(e) =
+        daemon.store.save_server_user(&daemon.name, &lr.user_id).await
+    {
+        warn!("Failed to save server user to DB: {e}");
+    }
+
+    // Same device as the served client (e.g. re-login after a
+    // soft logout keeps the device_id): keep that client and
+    // switch its token. A second PanClient would open a second
+    // OlmMachine on the same crypto store while the first is
+    // still running, and the two would diverge.
+    let existing = daemon.pan_clients.get(&lr.user_id).map(|c| c.clone());
+    if let Some(existing) = existing.filter(|c| c.device_id == lr.device_id) {
+        info!(user_id = %lr.user_id, device_id = %lr.device_id, "Re-login of served device; keeping its client");
+        daemon.relogin_client(&existing, &lr.access_token);
+        return;
+    }
+
+    let user_id = lr.user_id.clone();
+    match PanClient::new(
+        lr.user_id,
+        lr.device_id,
+        lr.access_token,
+        daemon.server_conf.clone(),
+        daemon.store.clone(),
+        &daemon.data_dir,
+        daemon.http_client.clone(),
+        daemon.ui_tx.clone(),
+    )
+    .await
+    {
+        Ok(client) => {
+            let client = Arc::new(client);
+            client.clone().start_sync().await;
+            daemon.register_client(client);
+        }
+        Err(e) => {
+            // The old device's saved session is already gone
+            // and this device's is saved; stop serving the old
+            // device so this one's next request retries the
+            // client setup instead of being refused as a
+            // second device.
+            warn!("Failed to create PanClient: {e}");
+            daemon.remove_client(&user_id);
+        }
+    }
 }
 
 /// `POST /_matrix/client/{r0,v3}/login`
@@ -121,43 +175,14 @@ pub async fn login(
         match serde_json::from_slice::<LoginResponse>(&resp_bytes) {
             Ok(lr) => {
                 info!(user_id = %lr.user_id, device_id = %lr.device_id, "Login captured");
-
-                if let Err(e) = daemon
-                    .store
-                    .save_access_token(&lr.user_id, &lr.device_id, &lr.access_token)
-                    .await
-                {
-                    warn!("Failed to save access token to DB: {e}");
-                }
-
-                if let Err(e) =
-                    daemon.store.save_server_user(&daemon.name, &lr.user_id).await
-                {
-                    warn!("Failed to save server user to DB: {e}");
-                }
-
-                if daemon.server_conf.use_keyring {
-                    save_to_keyring(&lr.user_id, &lr.device_id, &lr.access_token);
-                }
-
-                match PanClient::new(
-                    lr.user_id,
-                    lr.device_id,
-                    lr.access_token,
-                    daemon.server_conf.clone(),
-                    daemon.store.clone(),
-                    &daemon.data_dir,
-                    daemon.http_client.clone(),
-                    daemon.ui_tx.clone(),
-                )
-                .await
-                {
-                    Ok(client) => {
-                        let client = Arc::new(client);
-                        client.clone().start_sync().await;
-                        daemon.register_client(client);
-                    }
-                    Err(e) => warn!("Failed to create PanClient: {e}"),
+                // Run the bookkeeping in its own task: if the client drops
+                // the connection, hyper drops this handler, and stopping
+                // halfway (old device's session purged, new client not yet
+                // registered) would leave the new device refused as a
+                // second device.
+                let task = tokio::spawn(finish_login(daemon.clone(), lr));
+                if let Err(e) = task.await {
+                    warn!("Login bookkeeping task failed: {e}");
                 }
             }
             Err(e) => warn!("Could not parse login response: {e}"),
@@ -171,45 +196,105 @@ pub async fn login(
 // Logout — drop the session so a dead token isn't restored on next startup
 // ---------------------------------------------------------------------------
 
-/// Forget everything pantalaimon knows about one `(user_id, device_id)`
-/// session: the in-memory client registration is the caller's job (it
-/// differs between `logout` and `logout/all`); this handles the on-disk
-/// bits — the saved access token, the keyring entry, and the crypto store.
-async fn purge_session(daemon: &ProxyDaemon, user_id: &str, device_id: &str) {
-    info!(%user_id, %device_id, "Logout — purging session");
-
-    if let Err(e) = daemon.store.delete_access_token(user_id, device_id).await {
-        warn!(%user_id, %device_id, "delete_access_token: {e}");
-    }
-    if daemon.server_conf.use_keyring {
-        delete_from_keyring(user_id, device_id);
-    }
-    let crypto_dir = crypto_store_dir(&daemon.data_dir, user_id, device_id);
-    if let Err(e) = tokio::fs::remove_dir_all(&crypto_dir).await {
-        if e.kind() != std::io::ErrorKind::NotFound {
-            warn!(path = %crypto_dir.display(), "Failed to remove crypto store on logout: {e}");
-        }
-    }
-}
-
 /// `POST /_matrix/client/{r0,v3}/logout` — invalidates the calling device's
 /// session only.
+/// Look up the session a logout is for, before forwarding it. Once the
+/// upstream logout succeeds the token is dead and its session can no longer
+/// be identified to clean up, so an inconclusive lookup (whoami timed out or
+/// failed) is retried once and then refused with 503 rather than forwarded
+/// blind.
+async fn identify_for_logout(daemon: &ProxyDaemon, token: &str) -> Result<ClientLookup, Response> {
+    for _ in 0..2 {
+        match daemon.lookup_client(token).await {
+            ClientLookup::Unavailable { user_id: None, .. } => continue,
+            found => return Ok(found),
+        }
+    }
+    warn!("Could not identify the session for a logout; refusing it");
+    Err(matrix_error(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "pantalaimon could not verify this session; try again",
+    ))
+}
+
 pub async fn logout(
     State(daemon): State<Arc<ProxyDaemon>>,
     req: Request,
 ) -> Result<Response, AppError> {
     let token = extract_token(&req);
-    let client = match &token {
-        Some(tok) => daemon.resolve_client(tok).await,
+    let lookup = match &token {
+        Some(tok) => match identify_for_logout(&daemon, tok).await {
+            Ok(lookup) => Some(lookup),
+            Err(resp) => return Ok(resp),
+        },
         None => None,
+    };
+    let (client, unserved) = match lookup {
+        Some(ClientLookup::Found(client)) => (Some(client), None),
+        // Identified, but no client for it: a refused second device, or
+        // a saved session whose client couldn't be set up (keyring
+        // unreadable at startup, crypto store failed to open).
+        Some(ClientLookup::Unavailable { user_id: Some(u), device_id: Some(d) }) => (None, Some((u, d))),
+        _ => (None, None),
     };
 
     let (status, resp_headers, resp_bytes) = forward_post(&daemon, req).await?;
 
     if status.is_success() {
+        if let Some((user_id, device_id)) = unserved {
+            // Its saved session (if any) holds a token that is dead now;
+            // remove it so the next start doesn't restore it.
+            let daemon = daemon.clone();
+            let token = token.clone();
+            let task = tokio::spawn(async move {
+                // A concurrent request with this token may be creating its
+                // client right now (its checks passed before the upstream
+                // logout landed); wait for it, as the `Found` path does.
+                if let Some(tok) = &token {
+                    daemon.settle_token(tok).await;
+                }
+                let _user = daemon.lock_user(&user_id).await;
+                let served_device = daemon
+                    .pan_clients
+                    .get(&user_id)
+                    .is_some_and(|c| c.device_id == device_id);
+                let via_this_token =
+                    token.as_deref().is_some_and(|t| daemon.token_maps_to(t, &user_id));
+                if served_device && via_this_token {
+                    // That request won the race: its client runs on the
+                    // token just logged out.
+                    daemon.remove_client(&user_id);
+                    daemon.purge_session(&user_id, &device_id, true).await;
+                } else if !served_device {
+                    daemon.purge_session(&user_id, &device_id, true).await;
+                }
+                // Otherwise the device is served through a different token
+                // (logged in again with the same device ID): leave it.
+            });
+            if let Err(e) = task.await {
+                warn!("Logout cleanup task failed: {e}");
+            }
+        }
         if let Some(client) = client {
-            daemon.remove_client(&client.user_id);
-            purge_session(&daemon, &client.user_id, &client.device_id).await;
+            // The device is gone upstream now. Finish the cleanup in its own
+            // task so a client disconnect can't leave it half done (a saved
+            // dead session would be restored at the next start).
+            let daemon = daemon.clone();
+            let task = tokio::spawn(async move {
+                if let Some(tok) = &token {
+                    daemon.settle_token(tok).await;
+                }
+                let _user = daemon.lock_user(&client.user_id).await;
+                // Only if it is still the served client: a login of another
+                // device may have replaced it since it was resolved.
+                if daemon.is_registered(&client) {
+                    daemon.remove_client(&client.user_id);
+                }
+                daemon.purge_session(&client.user_id, &client.device_id, true).await;
+            });
+            if let Err(e) = task.await {
+                warn!("Logout cleanup task failed: {e}");
+            }
         }
     }
 
@@ -223,27 +308,35 @@ pub async fn logout_all(
     req: Request,
 ) -> Result<Response, AppError> {
     let token = extract_token(&req);
-    let client = match &token {
-        Some(tok) => daemon.resolve_client(tok).await,
+    // The user whose devices are being logged out. A second-device token
+    // (`Unavailable` with a known user) still identifies the user, and
+    // logout/all invalidates the served device's token too.
+    let user_id = match &token {
+        Some(tok) => match identify_for_logout(&daemon, tok).await {
+            Ok(ClientLookup::Found(client)) => Some(client.user_id.clone()),
+            Ok(ClientLookup::Unavailable { user_id, .. }) => user_id,
+            Ok(ClientLookup::NotAuthenticated) => None,
+            Err(resp) => return Ok(resp),
+        },
         None => None,
     };
 
     let (status, resp_headers, resp_bytes) = forward_post(&daemon, req).await?;
 
     if status.is_success() {
-        if let Some(client) = client {
-            let user_id = client.user_id.clone();
-            daemon.remove_client(&user_id);
-
-            match daemon.store.load_session_tokens(&daemon.name).await {
-                Ok(sessions) => {
-                    for (uid, device_id, _token) in
-                        sessions.into_iter().filter(|(uid, ..)| *uid == user_id)
-                    {
-                        purge_session(&daemon, &uid, &device_id).await;
-                    }
+        if let Some(user_id) = user_id {
+            // As in `logout`: don't let a disconnect stop this halfway.
+            let daemon = daemon.clone();
+            let task = tokio::spawn(async move {
+                if let Some(tok) = &token {
+                    daemon.settle_token(tok).await;
                 }
-                Err(e) => warn!(%user_id, "load_session_tokens: {e}"),
+                let _user = daemon.lock_user(&user_id).await;
+                daemon.remove_client(&user_id);
+                daemon.purge_other_sessions(&user_id, None, true).await;
+            });
+            if let Err(e) = task.await {
+                warn!("Logout cleanup task failed: {e}");
             }
         }
     }
@@ -473,7 +566,22 @@ pub async fn send_message(
 
     // Try to encrypt if we have a client for this token
     if let Some(tok) = token {
-        if let Some(client) = daemon.resolve_client(&tok).await {
+        let client = match daemon.lookup_client(&tok).await {
+            ClientLookup::Found(client) => Some(client),
+            // Invalid token: forward and let the homeserver reject it.
+            ClientLookup::NotAuthenticated => None,
+            // Valid-looking token but no client to encrypt with. Without one
+            // pantalaimon can't tell whether the room is encrypted, so refuse
+            // rather than risk sending plaintext into an encrypted room.
+            ClientLookup::Unavailable { .. } => {
+                warn!(%room_id, "No encryption session for this token, refusing to send");
+                return Ok(matrix_error(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "pantalaimon could not set up encryption for this session; message not sent",
+                ));
+            }
+        };
+        if let Some(client) = client {
             match serde_json::from_slice::<serde_json::Value>(&body_bytes) {
                 Ok(content) => {
                     match client.prepare_and_encrypt(&room_id, &event_type, content).await {
@@ -608,19 +716,34 @@ pub async fn upload(
     let body_bytes: Bytes =
         axum::body::to_bytes(body, 100 * 1024 * 1024).await.map_err(|_| AppError::Body)?;
 
-    // Encrypt only for authenticated users we know about.
-    // `token_to_user` is the O(1) cache; no async call needed here.
-    let is_known = token
-        .as_deref()
-        .map(|t| daemon.is_known_token(t))
-        .unwrap_or(false);
+    // Encrypt for every session pantalaimon manages. Same rule as
+    // `send_message`: a valid-looking token with no client to encrypt for
+    // is refused, never uploaded as plaintext.
+    let encrypt = match &token {
+        None => false,
+        Some(tok) => match daemon.lookup_client(tok).await {
+            ClientLookup::Found(_) => true,
+            // Invalid token: forward and let the homeserver reject it.
+            ClientLookup::NotAuthenticated => false,
+            ClientLookup::Unavailable { .. } => {
+                warn!("No encryption session for this token, refusing upload");
+                return Ok(matrix_error(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "pantalaimon could not set up encryption for this session; upload refused",
+                ));
+            }
+        },
+    };
 
-    let (upload_bytes, enc_info) = if is_known && !body_bytes.is_empty() {
+    let (upload_bytes, enc_info) = if encrypt && !body_bytes.is_empty() {
         match crate::client::PanClient::encrypt_attachment(body_bytes.clone()).await {
             Ok((cipher, info)) => (cipher, Some(info)),
             Err(e) => {
-                warn!("Failed to encrypt attachment: {e}");
-                (body_bytes, None)
+                warn!("Failed to encrypt attachment, refusing upload: {e}");
+                return Ok(matrix_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    &format!("Failed to encrypt attachment: {e}"),
+                ));
             }
         }
     } else {

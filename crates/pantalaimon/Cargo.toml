@@ -26,7 +26,7 @@ anyhow = { workspace = true }
 thiserror = { workspace = true }
 clap = { workspace = true }
 rusqlite = { workspace = true }
-keyring = { workspace = true }
+keyring-core = { workspace = true }
 configparser = { workspace = true }
 dashmap = { workspace = true }
 bytes = { workspace = true }
@@ -41,6 +41,18 @@ zbus = { version = "6", default-features = false, features = ["tokio", "service"
 matrix-sdk-crypto = { workspace = true }
 matrix-sdk-sqlite = { workspace = true }
 ruma = { workspace = true }
+
+# Platform credential stores for keyring-core (see src/tokens.rs). The same
+# selection keyring 4's `v1` feature makes, but wired up by hand so a failed
+# store initialisation can be retried instead of cached for the process.
+[target.'cfg(target_os = "macos")'.dependencies]
+apple-native-keyring-store = { version = "1", features = ["keychain"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-native-keyring-store = "1"
+
+[target.'cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))'.dependencies]
+zbus-secret-service-keyring-store = { version = "1", features = ["crypto-rust"] }
 
 [build-dependencies]
 clap = { workspace = true }

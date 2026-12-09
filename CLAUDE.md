@@ -75,7 +75,8 @@ crates/
         server.rs   — DbusServer: zbus ControlIface + DevicesIface
         mod.rs
       messages.rs   — DaemonToUi / UiToDaemon enums
-      store.rs      — PanStore: SQLite via sqlx (tokens, media keys)
+      store.rs      — PanStore: SQLite via rusqlite (tokens, media keys)
+      tokens.rs     — access-token persistence: pan.db vs OS keyring, startup migration
       error.rs      — AppError
       lib.rs
   panctl/        — panctl binary (clap CLI + zbus client)
@@ -141,23 +142,28 @@ INI format, `[Default]` section + one section per server. Key options:
 | `ListenAddress` | `localhost` | Use `0.0.0.0` in containers |
 | `ListenPort` | `8009` | |
 | `UseSSL` / `SSL` | `True` | Whether upstream uses HTTPS |
-| `UseKeyring` | `True` | Set `False` in containers |
+| `UseKeyring` | `True` | Token in OS keyring, `pan.db` row holds `""`; falls back to `pan.db` if a keyring call fails or exceeds 10s. At most 2 keyring calls run at once, and while a timed-out or cancelled call is still blocked new calls fail fast (no thread leak). Store open is retried every 30s. Set `False` in containers |
 | `IgnoreVerification` | `False` | Skip unverified-device check |
 | `Tofu` | `False` | Trust-on-first-use: auto-trust a user's devices the first time seen; new devices added later, or a key that no longer matches, still require manual verification. No effect if `IgnoreVerification = True` |
 | `DropOldKeys` | `False` | Prune duplicate Megolm sessions on startup |
 
 ### Store
 
-`PanStore` uses sqlx + SQLite. Tables:
-- `pan_server_user` — which users belong to which server
-- `pan_access_token` — tokens when `UseKeyring = False`
-- `pan_media_info` — media encryption keys keyed by `(server, mxc_server, mxc_path)`
-- `pan_upload_info` — filename + mimetype for uploaded media
+`PanStore` uses rusqlite, pinned to the version `matrix-sdk-sqlite` uses (both link `libsqlite3-sys`, so they can't differ). Table names match the Python pantalaimon's peewee schema:
+- `servers`, `serverusers` — which users belong to which server
+- `accesstokens` — one row per session; this is how sessions are enumerated at startup. `token` is the access token, or `""` when the token is in the OS keyring. Go through `tokens.rs` (`save`/`resolve`/`delete`), not the store methods directly, so the keyring stays in sync
+- `pansynctokens`, `panfetchertasks` — sync state
+- `panmediainfo` — media encryption keys keyed by `(server, mxc_server, mxc_path)`
+- `panuploadinfo` — filename + mimetype for uploaded media
+- `pantofudevices` — TOFU-pinned device keys
+- `pendingkeyringdeletes` — keyring entries that may hold a token they shouldn't: a timed-out keyring write (could land later), or a delete that failed when the session was removed; retried at startup (`tokens::retry_pending_deletes`), cleared by a new keyring save for the same session
 - `schema_version` — migration tracking
 
 Crypto state (Olm/Megolm sessions, device keys, verification state) is stored separately per user in `matrix-sdk-sqlite` (`SqliteCryptoStore`) under `<data_dir>/crypto-<user>_<device>/`.
 
 ### Known limitations
+
+- One device per Matrix user. `pan_clients` is keyed by user ID. In `create_client_for_token`, a new token for the *same* device (refresh, upstream re-login) is mapped to the client as an extra token (`TokenHistory`, at most 3 kept, ordered by first sight). The client's access token and the saved token move to the newest extra only once whoami rejects the current one: checked when the new token is first seen, then at most every 30s on the fast path while the device keeps using it. Never moves to an older token, so overlapping tokens under refresh can't flip it back; tokens dropped from the extras are remembered (up to 16) with their original order, so a straggler can't jump ahead. A token for a *different* device replaces the served device only if whoami rejects that device's token *and* `GET /devices` (read with the newcomer's valid token) no longer lists it. `soft_logout` alone can't be trusted: Synapse+MAS returns `soft_logout: false` for merely expired tokens. Otherwise the newcomer is refused (`Unavailable`, sends/uploads 503, cached for 30s). Logging in through pantalaimon as a new device drops the previous device's saved token. At startup, users with several saved devices (pre-0.12 data) are resolved by `select_sessions_to_restore`: devices whose token is rejected and which a valid sibling token's `/devices` no longer lists lose their saved token, the newest remaining one with a valid token is restored (newest overall if none is valid), and a warning names any others. Eviction on whoami evidence never deletes a crypto store (an unknown token does not prove the device is gone); only explicit `/logout` and `/logout/all` do. Changes to a user's client or saved session (token switch, auto-create, stale replacement, login, logout) hold the per-user `lock_user` lock; lock order is token `resolving` lock, then user lock. whoami and `/devices` have their own 10s timeout (`WHOAMI_TIMEOUT`); the shared HTTP client has none because it carries long-poll `/sync`.
 
 - No independent sync loop — pantalaimon's OlmMachine is only updated when a client syncs through it. Verification requests from other clients won't be visible until the proxied client syncs.
 - panctl is not interactive (no REPL); each command is a separate invocation. `panctl watch` runs continuously and prints events (blocked sends, SAS invites) as they arrive, with the exact follow-up command to run — but there are still no OS notifications, so a terminal has to be watching it.

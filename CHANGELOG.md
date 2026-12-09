@@ -4,6 +4,26 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## Unreleased
+
+### Fixed
+- `UseKeyring = True` now stores access tokens in the OS keyring (Keychain, Credential Manager, Secret Service). Previously the keyring crate ran on its in-memory mock store and every token stayed in plain text in `pan.db`.
+- Sessions that a client resumes without logging in through pantalaimon (no saved session, e.g. after the data directory was reset) now get an encryption client. The lookup called `/_matrix/client/v3/whoami` instead of `/_matrix/client/v3/account/whoami`, so it always failed and messages from such sessions were **sent to the homeserver unencrypted**. Their tokens are also no longer written to `pan.db` regardless of `UseKeyring`.
+- If pantalaimon cannot set up an encryption client for a valid token, sends and media uploads are refused with a 503 instead of being forwarded as plaintext. An attachment that fails to encrypt is refused instead of uploaded as-is. Concurrent first requests on a resumed session wait for its client instead of proceeding without one.
+- Shutdown no longer hangs when a keyring call is stuck on an unanswered unlock prompt.
+- A token for a second device of a user pantalaimon already serves is refused instead of being handled by the first device's encryption client. pantalaimon supports one device per user. If the served device no longer exists upstream (its token is rejected and the account's device list lacks it), the new device replaces it, keeping its encryption keys on disk; an expired token (refresh tokens, MAS) does not count. Logging in through pantalaimon as a new device drops the old device's saved session. **Upgrade note:** if `pan.db` holds several saved devices for one account, the first start drops those that no longer exist upstream and restores the newest of the rest that still has a working token (or the newest, if none does), with a warning if that was ambiguous (see README).
+- A new access token for the same device (token refresh, or re-login upstream) is now picked up and saved as soon as the old one stops working, including when the client refreshes before expiry; previously the encryption client kept using the old, revoked token.
+- `logout/all` from a device pantalaimon does not serve now also purges the served device's session.
+- Re-login with the served device's own device ID (for example after a soft logout) keeps its encryption client and switches the token, instead of opening a second encryption client on the same crypto store.
+- A panctl command (SAS, key import/export) no longer blocks logins, logouts and client changes for the same user while it runs; on a single-CPU host this could deadlock the daemon.
+
+### Changed
+- On the first start with `UseKeyring = True`, tokens already in `pan.db` move into the keyring. Switching `UseKeyring` off moves them back. **Downgrading** to 0.11.0 or earlier requires one start with `UseKeyring = False` first; see the README.
+- If the keyring is unavailable or does not answer within 10 seconds, the token is kept in `pan.db` with a warning, so login and startup never hang on a locked keyring.
+- Upgraded reqwest to 0.13 (rustls only; OpenSSL is no longer a dependency), zbus to 6, dirs to 7 and clap_mangen to 0.3.
+
+---
+
 ## 0.11.0 — Rust rewrite
 
 Complete rewrite in Rust. The Python implementation and its libolm dependency have been removed.

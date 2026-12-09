@@ -81,9 +81,31 @@ Place it at `~/.config/pantalaimon/pantalaimon.conf` or pass `-c /path/to/pantal
 | `ListenAddress` | `localhost` | Address pantalaimon listens on |
 | `ListenPort` | `8009` | Port pantalaimon listens on |
 | `UseSSL` | `True` | Whether the upstream homeserver uses HTTPS |
-| `UseKeyring` | `True` | Store access tokens in the OS keyring; set `False` in containers |
+| `UseKeyring` | `True` | Store access tokens in the OS keyring instead of `pan.db`; set `False` in containers. See [Access tokens](#access-tokens) |
 | `IgnoreVerification` | `False` | Skip the unverified-device check on send; useful for bots |
 | `DropOldKeys` | `False` | Prune old inbound Megolm sessions on startup |
+
+### Access tokens
+
+pantalaimon saves each session's access token so it can restore the session after a restart.
+
+With `UseKeyring = True` the token goes into the OS keyring: Keychain on macOS, Credential Manager on Windows, and the Secret Service (GNOME Keyring, KWallet) on Linux. `pan.db` keeps only a placeholder row for the session. If the keyring is unavailable, pantalaimon logs a warning and stores the token in `pan.db` instead. That covers a headless Linux host with no Secret Service, and a keyring call that gets no answer within 10 seconds, such as a locked collection or a Keychain access prompt nobody responds to. While such a call is still waiting, later keyring calls go straight to `pan.db` instead of piling up behind it. A keyring that was not running at startup is retried every 30 seconds; restart pantalaimon to move tokens saved in the meantime into it. If opening the keyring itself never responds, keyring access stays off until pantalaimon is restarted.
+
+With `UseKeyring = False` the token is stored in plain text in `pan.db`, so protect the data directory accordingly.
+
+At startup pantalaimon moves each saved token to wherever the current setting says it belongs. Changing `UseKeyring` therefore does not log anyone out. Tokens saved in `pan.db` by earlier versions move into the keyring on the first start with `UseKeyring = True`.
+
+> Versions up to 0.11.0 never wrote to the real OS keyring, even with `UseKeyring = True`; tokens were always in `pan.db`. The first start after upgrading moves them.
+
+#### One device per user
+
+pantalaimon serves one device per Matrix account. A second device of the same account using the proxy is refused (sends and uploads return 503) while the first is still logged in; log in through pantalaimon with the device you want, or log the other one out, to switch.
+
+Earlier versions kept a saved session for every device you logged in with. On the first start after upgrading, pantalaimon drops saved devices that no longer exist on your account (their encryption keys stay on disk) and restores the newest of the rest that still has a working token (or the newest, if none does). If it can't tell which one you use, it logs a warning naming the devices; log in again through pantalaimon with the right one.
+
+#### Downgrading
+
+Older versions can't read tokens from the keyring: they see the empty placeholder in `pan.db` and restore every session with an empty access token. Before going back to 0.11.0 or earlier, set `UseKeyring = False` and start the current version once. That moves every token back into `pan.db`, after which the older binary works as before.
 
 ### Container config
 

@@ -14,14 +14,12 @@ mod error;
 mod messages;
 mod proxy;
 mod store;
+mod tokens;
 
 use client::PanClient;
 use config::read_config;
 use messages::{DaemonToUi, UiToDaemon};
-use proxy::{
-    daemon::ProxyDaemon,
-    routes::{load_from_keyring, save_to_keyring},
-};
+use proxy::daemon::ProxyDaemon;
 use store::PanStore;
 
 // ---------------------------------------------------------------------------
@@ -75,8 +73,19 @@ impl From<LogLevelArg> for tracing::Level {
 // Entry point
 // ---------------------------------------------------------------------------
 
-#[tokio::main]
-async fn main() -> Result<()> {
+/// How long shutdown waits for blocking tasks. A keyring call stuck on an
+/// unanswered unlock prompt never finishes, and dropping the runtime
+/// normally waits for it indefinitely.
+const SHUTDOWN_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
+
+fn main() -> Result<()> {
+    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
+    let result = runtime.block_on(run());
+    runtime.shutdown_timeout(SHUTDOWN_GRACE);
+    result
+}
+
+async fn run() -> Result<()> {
     let cli = Cli::parse();
 
     // Config file
@@ -130,6 +139,13 @@ async fn main() -> Result<()> {
         daemons.insert(server_name.clone(), daemon);
     }
 
+    if pan_conf.servers.values().any(|s| s.use_keyring) {
+        tokens::check_os_keyring().await;
+    }
+    // Keyring entries of removed sessions whose delete failed last time.
+    // Touches the keyring only if there are any.
+    tokens::retry_pending_deletes(&store, &tokens::OS_KEYRING).await;
+
     // Restore PanClients for every user that was logged in during a previous run.
     for (server_name, server_conf) in &pan_conf.servers {
         let sessions = store.load_session_tokens(server_name).await?;
@@ -140,26 +156,34 @@ async fn main() -> Result<()> {
             info!(server = %server_name, count = sessions.len(), "Restoring saved sessions");
         }
 
-        for (user_id, device_id, db_token) in sessions {
-            let token = if server_conf.use_keyring {
-                load_from_keyring(&user_id, &device_id).unwrap_or(db_token.clone())
-            } else {
-                db_token.clone()
-            };
-
-            if server_conf.use_keyring && token != db_token {
-                if let Err(e) = store.save_access_token(&user_id, &device_id, &token).await {
-                    warn!(%user_id, "Failed to refresh DB token from keyring: {e}");
+        // Resolve every session's token concurrently: each keyring call can
+        // take up to its timeout when the keyring is locked, and the HTTP
+        // listener does not start until this loop is done.
+        let resolved = futures_util::future::join_all(sessions.into_iter().map(
+            |(user_id, device_id, db_token)| {
+                let store = &store;
+                async move {
+                    let token = tokens::resolve(
+                        store,
+                        &tokens::OS_KEYRING,
+                        server_conf.use_keyring,
+                        &user_id,
+                        &device_id,
+                        &db_token,
+                    )
+                    .await;
+                    (user_id, device_id, token)
                 }
-            }
+            },
+        ))
+        .await;
 
-            if server_conf.use_keyring {
-                save_to_keyring(&user_id, &device_id, &token);
-            }
+        let daemon = daemons.get(server_name).unwrap().clone();
+        let selected = daemon.select_sessions_to_restore(resolved).await;
 
+        for (user_id, device_id, token) in selected {
             info!(%user_id, %device_id, server = %server_name, "Restored session");
 
-            let daemon = daemons.get(server_name).unwrap().clone();
             let client = match PanClient::new(
                 user_id,
                 device_id,
@@ -195,7 +219,12 @@ async fn main() -> Result<()> {
             let user = cmd.pan_user().to_owned();
             let mut found = false;
             for daemon in daemons_for_router.iter() {
-                if let Some(client) = daemon.pan_clients.get(&user) {
+                // Clone the Arc out: holding the DashMap guard across the
+                // await would block every insert/remove on that shard
+                // (login, logout, client replacement) until the command
+                // finishes, and deadlock on a single worker thread.
+                let client = daemon.pan_clients.get(&user).map(|c| c.clone());
+                if let Some(client) = client {
                     client.handle_ui_command(cmd.clone()).await;
                     found = true;
                     break;
