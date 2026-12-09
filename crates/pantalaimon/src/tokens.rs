@@ -296,6 +296,33 @@ where
     };
     let permit = permit.context("keyring gate closed")?;
 
+    /// Marks the call abandoned if the async side stops waiting for any
+    /// reason: timeout, or the caller's future being dropped (client
+    /// disconnect cancels the handler). Either way the thread may still be
+    /// blocked, so it must count as hung until it returns.
+    struct AbandonOnDrop {
+        state: Arc<AtomicU8>,
+        gate: &'static CallGate,
+    }
+    impl Drop for AbandonOnDrop {
+        fn drop(&mut self) {
+            // Normal completion: nothing to do (and no transient bump that
+            // could make a concurrent call fail fast).
+            if self.state.load(Ordering::Acquire) == DONE {
+                return;
+            }
+            self.gate.hung.fetch_add(1, Ordering::AcqRel);
+            if self
+                .state
+                .compare_exchange(RUNNING, ABANDONED, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+            {
+                // Already finished; the thread will not decrement.
+                self.gate.hung.fetch_sub(1, Ordering::AcqRel);
+            }
+        }
+    }
+
     let state = Arc::new(AtomicU8::new(RUNNING));
     let task_state = state.clone();
     let task = spawn_blocking(move || {
@@ -309,21 +336,12 @@ where
         result
     });
 
+    let _abandon = AbandonOnDrop { state, gate };
     match tokio::time::timeout_at(deadline, task).await {
         Ok(joined) => joined.context("keyring task panicked")?,
-        Err(_) => {
-            gate.hung.fetch_add(1, Ordering::AcqRel);
-            if state
-                .compare_exchange(RUNNING, ABANDONED, Ordering::AcqRel, Ordering::Acquire)
-                .is_err()
-            {
-                // Finished just now; it will not decrement.
-                gate.hung.fetch_sub(1, Ordering::AcqRel);
-            }
-            bail!(
-                "keyring did not respond within {KEYRING_TIMEOUT:?} (locked, or waiting on an unlock prompt?)"
-            )
-        }
+        Err(_) => bail!(
+            "keyring did not respond within {KEYRING_TIMEOUT:?} (locked, or waiting on an unlock prompt?)"
+        ),
     }
 }
 
@@ -782,6 +800,25 @@ mod tests {
         let before = ks.calls.load(Ordering::SeqCst);
         save(store, ks, true, U, "AFTER", "tok").await.unwrap();
         assert_eq!(ks.calls.load(Ordering::SeqCst), before + 1);
+    }
+
+    /// A caller that stops waiting before the timeout (its future dropped,
+    /// e.g. the HTTP client disconnected) still leaves the call counted as
+    /// hung, so later calls fail fast instead of racing the stuck one.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn cancelled_keyring_call_counts_as_hung() {
+        let (store, _dir) = make_store().await;
+        let ks = FakeKeyring::leak_hanging();
+        let cancelled =
+            tokio::time::timeout(KEYRING_TIMEOUT / 4, save(&store, ks, true, U, D, "old")).await;
+        assert!(cancelled.is_err(), "save should still be running");
+        assert_eq!(ks.gate.hung.load(Ordering::SeqCst), 1);
+
+        let started = Instant::now();
+        save(&store, ks, true, U, D, "new").await.unwrap();
+        assert!(started.elapsed() < KEYRING_TIMEOUT / 2, "did not fail fast");
+        assert_eq!(db_token(&store).await.as_deref(), Some("new"));
+        assert_eq!(ks.calls.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]

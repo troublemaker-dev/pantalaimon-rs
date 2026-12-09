@@ -1249,6 +1249,37 @@ async fn test_client_advances_when_current_token_dies() {
     assert!(matches!(daemon.lookup_client(T1).await, ClientLookup::NotAuthenticated));
 }
 
+/// A straggler with a token that was dropped from the extras (more than
+/// three newer ones since) keeps its original place in the order: it never
+/// becomes current, and the device's real newest token still can.
+#[tokio::test]
+async fn test_reseen_evicted_token_does_not_roll_back() {
+    let mock = MockServer::start().await;
+    mount_crypto_noise(&mock).await;
+    let (daemon, router, _dir) = make_daemon(&mock).await;
+    let _router = do_login(router, &mock).await;
+    daemon.set_token_recheck_interval(Duration::ZERO);
+
+    mount_whoami_for(&mock, T1, whoami_device("DEVICE1")).await;
+    for t in ["syt_a", "syt_b", "syt_c", "syt_d"] {
+        mount_whoami_for(&mock, t, whoami_device("DEVICE1")).await;
+        assert!(matches!(daemon.lookup_client(t).await, ClientLookup::Found(_)));
+    }
+    // syt_a has been evicted from the extras by now.
+
+    mock.reset().await;
+    mount_crypto_noise(&mock).await;
+    mount_whoami_for(&mock, T1, token_rejected(true)).await;
+    mount_whoami_for(&mock, "syt_a", whoami_device("DEVICE1")).await;
+
+    let ClientLookup::Found(client) = daemon.lookup_client("syt_a").await else { panic!() };
+    assert_ne!(client.access_token(), "syt_a", "rolled back to an evicted token");
+
+    assert!(matches!(daemon.lookup_client("syt_d").await, ClientLookup::Found(_)));
+    assert_eq!(client.access_token(), "syt_d");
+    assert_eq!(saved_token(&daemon, "DEVICE1").await.as_deref(), Some("syt_d"));
+}
+
 /// A request with an older extra token never moves the client back.
 #[tokio::test]
 async fn test_client_never_advances_to_older_token() {
@@ -1504,9 +1535,10 @@ async fn test_restore_selection_purges_dead_legacy_device() {
     assert_eq!(saved_token(&daemon, "DEVICE1").await, None);
 }
 
-/// When more than one legacy device may still be alive (here one valid, one
-/// expired), the most recently created is restored and the other is kept
-/// on disk rather than guessed away.
+/// When more than one legacy device may still be alive (here an older one
+/// with a valid token, a newer one with an expired token), the one with the
+/// valid token is restored, and the other is kept on disk rather than
+/// guessed away.
 #[tokio::test]
 async fn test_restore_selection_keeps_ambiguous_legacy_devices() {
     let mock = MockServer::start().await;
@@ -1522,8 +1554,8 @@ async fn test_restore_selection_keeps_ambiguous_legacy_devices() {
     let selected = daemon.select_sessions_to_restore(sessions).await;
 
     assert_eq!(selected.len(), 1);
-    assert_eq!(selected[0].1, "DEVICE2");
-    assert_eq!(saved_token(&daemon, "DEVICE1").await.as_deref(), Some("t1"));
+    assert_eq!(selected[0].1, "DEVICE1");
+    assert_eq!(saved_token(&daemon, "DEVICE2").await.as_deref(), Some("t2"));
 }
 
 /// Re-login with the served device's own device_id (spec behaviour after a

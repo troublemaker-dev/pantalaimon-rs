@@ -105,15 +105,32 @@ struct TokenHistory {
     /// Sequence number of the client's current token (0 = the token it was
     /// created or restored with).
     current_seq: u64,
-    /// Mapped tokens other than the current one, oldest first, at most
-    /// [`MAX_EXTRA_TOKENS`].
+    /// Mapped tokens other than the current one, oldest first (by seq), at
+    /// most [`MAX_EXTRA_TOKENS`].
     extra: VecDeque<(String, u64)>,
+    /// Tokens dropped from `extra` (or replaced as current), with their
+    /// original seq, at most [`MAX_RETIRED_TOKENS`]. A straggler request
+    /// with one of them gets its old place back instead of a new, highest
+    /// seq that would let it roll the client back.
+    retired: VecDeque<(String, u64)>,
     last_check: Option<Instant>,
+}
+
+impl TokenHistory {
+    fn retire(&mut self, token: String, seq: u64) {
+        self.retired.push_back((token, seq));
+        while self.retired.len() > MAX_RETIRED_TOKENS {
+            self.retired.pop_front();
+        }
+    }
 }
 
 /// Extra tokens kept mapped per user. Older ones are unmapped; if one shows
 /// up again it goes through whoami like any unknown token.
 const MAX_EXTRA_TOKENS: usize = 3;
+
+/// Retired tokens remembered per user (see `TokenHistory::retired`).
+const MAX_RETIRED_TOKENS: usize = 16;
 
 /// Default for `token_recheck_ms`.
 const TOKEN_RECHECK: Duration = Duration::from_secs(30);
@@ -221,15 +238,23 @@ impl ProxyDaemon {
     /// switching the client to it yet. Keeps at most [`MAX_EXTRA_TOKENS`].
     fn add_extra_token(&self, user_id: &str, token: &str) {
         let mut h = self.token_history.entry(user_id.to_owned()).or_default();
-        h.next_seq += 1;
-        let seq = h.next_seq;
-        h.extra.push_back((token.to_owned(), seq));
+        // A token seen before keeps its original place in the order.
+        let seq = match h.retired.iter().position(|(t, _)| t == token) {
+            Some(pos) => h.retired.remove(pos).map(|(_, seq)| seq).unwrap_or(0),
+            None => {
+                h.next_seq += 1;
+                h.next_seq
+            }
+        };
+        let at = h.extra.partition_point(|(_, s)| *s < seq);
+        h.extra.insert(at, (token.to_owned(), seq));
         // The current token was just checked by the caller.
         h.last_check = Some(Instant::now());
         self.token_to_user.insert(token.to_owned(), user_id.to_owned());
         while h.extra.len() > MAX_EXTRA_TOKENS {
-            if let Some((old, _)) = h.extra.pop_front() {
+            if let Some((old, old_seq)) = h.extra.pop_front() {
                 self.token_to_user.remove(&old);
+                h.retire(old, old_seq);
             }
         }
     }
@@ -291,11 +316,13 @@ impl ProxyDaemon {
             let Some(pos) = h.extra.iter().position(|(t, _)| t == token) else {
                 return;
             };
-            let seq = h.extra.remove(pos).map(|(_, seq)| seq).unwrap_or(0);
+            let seq = h.extra[pos].1;
             if seq <= h.current_seq {
                 return;
             }
-            h.current_seq = seq;
+            h.extra.remove(pos);
+            let old_seq = std::mem::replace(&mut h.current_seq, seq);
+            h.retire(client.access_token(), old_seq);
         }
         let old = client.access_token();
         info!(%user_id, device_id = %client.device_id, "Access token rotated for existing session");
@@ -420,17 +447,23 @@ impl ProxyDaemon {
                     // crypto store is kept.
                     self.purge_session(&user_id, &device_id, false).await;
                 } else {
-                    alive.push((device_id, token));
+                    let valid = matches!(check, Whoami::Valid { .. });
+                    alive.push((device_id, token, valid));
                 }
             }
 
-            let Some((device_id, token)) = alive.pop() else { continue };
+            // A valid token is direct evidence the device is in use; prefer
+            // the newest such device, else the newest overall.
+            let pick = alive.iter().rposition(|(_, _, valid)| *valid).or(alive.len().checked_sub(1));
+            let Some(pick) = pick else { continue };
+            let (device_id, token, _) = alive.remove(pick);
             if !alive.is_empty() {
-                let others: Vec<&str> = alive.iter().map(|(d, _)| d.as_str()).collect();
+                let others: Vec<&str> = alive.iter().map(|(d, ..)| d.as_str()).collect();
                 warn!(
                     %user_id, restoring = %device_id, not_restored = ?others,
                     "Several saved devices for one user; pantalaimon serves one device per \
-                     user and is restoring the most recently created. If that is not the \
+                     user and is restoring the newest one with a working token (or the newest, \
+                     if none works). If that is not the \
                      device you use, log in again through pantalaimon with the right one \
                      (or log the others out)."
                 );
