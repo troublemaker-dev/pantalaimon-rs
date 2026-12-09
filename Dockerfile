@@ -6,7 +6,6 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
     --mount=type=cache,target=/var/lib/apt,sharing=locked \
     apt-get update && apt-get install -y --no-install-recommends \
     pkg-config \
-    libssl-dev \
     libdbus-1-dev \
     libsqlite3-dev
 
@@ -34,7 +33,6 @@ FROM debian:trixie-slim
 RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
     --mount=type=cache,target=/var/lib/apt,sharing=locked \
     apt-get update && apt-get install -y --no-install-recommends \
-    libssl3 \
     libdbus-1-3 \
     libsqlite3-0 \
     dbus \
