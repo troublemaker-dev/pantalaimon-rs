@@ -101,7 +101,7 @@ At startup pantalaimon moves each saved token to wherever the current setting sa
 
 pantalaimon serves one device per Matrix account. A second device of the same account using the proxy is refused (sends and uploads return 503) while the first is still logged in; log in through pantalaimon with the device you want, or log the other one out, to switch.
 
-Earlier versions kept a saved session for every device you logged in with. On the first start after upgrading, pantalaimon drops saved devices whose token the homeserver no longer accepts (their encryption keys stay on disk) and restores the newest of the rest that still has a working token (or the newest, if none does). If it can't tell which one you use, it logs a warning naming the devices; log in again through pantalaimon with the right one.
+Earlier versions kept a saved session for every device you logged in with. On the first start after upgrading, pantalaimon drops saved devices that no longer exist on your account (their encryption keys stay on disk) and restores the newest of the rest that still has a working token (or the newest, if none does). If it can't tell which one you use, it logs a warning naming the devices; log in again through pantalaimon with the right one.
 
 #### Downgrading
 
