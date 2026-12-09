@@ -1678,6 +1678,55 @@ async fn test_logout_purges_identified_session_without_client() {
     assert_eq!(saved_token(&daemon, "DEVICE1").await, None);
 }
 
+/// The logout's lookup finds no client, but a concurrent request with the
+/// same token creates one before the upstream logout lands: the cleanup
+/// must still remove that client and its saved session.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_logout_cleans_up_client_created_by_racing_request() {
+    let mock = MockServer::start().await;
+    mount_crypto_noise(&mock).await;
+    let (daemon, router, _dir) = make_daemon(&mock).await;
+    daemon.store.save_access_token("@alice:localhost", "DEVICE1", "syt_saved").await.unwrap();
+    daemon.store.save_server_user("test", "@alice:localhost").await.unwrap();
+
+    // Logout's lookup: identified, re-check fails (no client). Later
+    // lookups succeed.
+    Mock::given(method("GET"))
+        .and(path("/_matrix/client/v3/account/whoami"))
+        .respond_with(whoami_device("DEVICE1"))
+        .up_to_n_times(1)
+        .mount(&mock)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/_matrix/client/v3/account/whoami"))
+        .respond_with(ResponseTemplate::new(502))
+        .up_to_n_times(1)
+        .mount(&mock)
+        .await;
+    mount_whoami_for(&mock, "syt_saved", whoami_device("DEVICE1")).await;
+    Mock::given(method("POST"))
+        .and(path("/_matrix/client/v3/logout"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!({}))
+                .set_delay(Duration::from_millis(400)),
+        )
+        .mount(&mock)
+        .await;
+
+    let (resp, raced) = tokio::join!(
+        router.oneshot(post("/_matrix/client/v3/logout", "syt_saved")),
+        async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            daemon.lookup_client("syt_saved").await
+        }
+    );
+    assert_eq!(resp.unwrap().status(), 200);
+    assert!(matches!(raced, ClientLookup::Found(_)), "racing request should create a client");
+    assert!(daemon.pan_clients.get("@alice:localhost").is_none());
+    assert_eq!(saved_token(&daemon, "DEVICE1").await, None);
+}
+
 /// A legacy multi-device user whose newest device's token can't be read
 /// (keyring down) gets nothing restored, rather than the older device.
 #[tokio::test]

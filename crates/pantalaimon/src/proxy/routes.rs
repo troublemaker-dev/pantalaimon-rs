@@ -245,15 +245,31 @@ pub async fn logout(
             // Its saved session (if any) holds a token that is dead now;
             // remove it so the next start doesn't restore it.
             let daemon = daemon.clone();
+            let token = token.clone();
             let task = tokio::spawn(async move {
+                // A concurrent request with this token may be creating its
+                // client right now (its checks passed before the upstream
+                // logout landed); wait for it, as the `Found` path does.
+                if let Some(tok) = &token {
+                    daemon.settle_token(tok).await;
+                }
                 let _user = daemon.lock_user(&user_id).await;
-                let served = daemon
+                let served_device = daemon
                     .pan_clients
                     .get(&user_id)
                     .is_some_and(|c| c.device_id == device_id);
-                if !served {
+                let via_this_token =
+                    token.as_deref().is_some_and(|t| daemon.token_maps_to(t, &user_id));
+                if served_device && via_this_token {
+                    // That request won the race: its client runs on the
+                    // token just logged out.
+                    daemon.remove_client(&user_id);
+                    daemon.purge_session(&user_id, &device_id, true).await;
+                } else if !served_device {
                     daemon.purge_session(&user_id, &device_id, true).await;
                 }
+                // Otherwise the device is served through a different token
+                // (logged in again with the same device ID): leave it.
             });
             if let Err(e) = task.await {
                 warn!("Logout cleanup task failed: {e}");

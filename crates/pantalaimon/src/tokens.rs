@@ -474,6 +474,11 @@ pub async fn save(
             }
         }
     } else {
+        // UseKeyring off, but the token being replaced is in the keyring
+        // (it couldn't be moved out at startup): that copy is orphaned now.
+        if replacing_keyring_token {
+            note_keyring_copy(store, user_id, device_id).await;
+        }
         token
     };
     store.save_access_token(user_id, device_id, db_value).await
@@ -1122,6 +1127,18 @@ mod tests {
         save(&store, ks, true, U, D, "old").await.unwrap();
         let failing = FakeKeyring::leak(true);
         save(&store, failing, true, U, D, "new").await.unwrap();
+        assert_eq!(db_token(&store).await.as_deref(), Some("new"));
+        assert_eq!(store.load_pending_keyring_deletes().await.unwrap().len(), 1);
+    }
+
+    /// UseKeyring off, replacing a token still held in the keyring: the old
+    /// keyring copy is recorded for cleanup.
+    #[tokio::test]
+    async fn save_without_keyring_over_keyring_token_records_old_copy() {
+        let (store, _dir) = make_store().await;
+        store.save_access_token(U, D, "").await.unwrap();
+        let ks = FakeKeyring::leak(false);
+        save(&store, ks, false, U, D, "new").await.unwrap();
         assert_eq!(db_token(&store).await.as_deref(), Some("new"));
         assert_eq!(store.load_pending_keyring_deletes().await.unwrap().len(), 1);
     }

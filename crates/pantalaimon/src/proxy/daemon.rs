@@ -290,6 +290,11 @@ impl ProxyDaemon {
         }
     }
 
+    /// True if `token` currently resolves to `user_id`'s client.
+    pub fn token_maps_to(&self, token: &str, user_id: &str) -> bool {
+        self.token_to_user.get(token).is_some_and(|u| u.as_str() == user_id)
+    }
+
     /// Number of tokens that resolve to `user_id`. For tests.
     #[doc(hidden)]
     #[allow(dead_code)] // used by integration tests, not the binary
