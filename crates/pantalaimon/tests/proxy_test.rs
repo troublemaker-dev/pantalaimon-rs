@@ -962,14 +962,14 @@ async fn test_search_all_route_variants_intercepted() {
 async fn test_resumed_session_auto_creates_client() {
     let mock = MockServer::start().await;
     mount_crypto_noise(&mock).await;
-    mount_whoami(&mock, whoami_ok(), 1).await;
+    mount_whoami(&mock, whoami_ok(), 2).await; // lookup + re-check under the user lock
 
     let (daemon, _router, _dir) = make_daemon(&mock).await;
     match daemon.lookup_client("syt_resumed").await {
         ClientLookup::Found(client) => assert_eq!(client.user_id, "@alice:localhost"),
         _ => panic!("expected a client for a valid resumed token"),
     }
-    // Second lookup takes the fast path (whoami expected exactly once).
+    // Second lookup takes the fast path (no further whoami).
     assert!(daemon.resolve_client("syt_resumed").await.is_some());
 }
 
@@ -979,7 +979,7 @@ async fn test_resumed_session_auto_creates_client() {
 async fn test_concurrent_first_lookups_create_one_client() {
     let mock = MockServer::start().await;
     mount_crypto_noise(&mock).await;
-    mount_whoami(&mock, whoami_ok().set_delay(Duration::from_millis(200)), 1).await;
+    mount_whoami(&mock, whoami_ok().set_delay(Duration::from_millis(200)), 2).await; // lookup + re-check under the user lock
 
     let (daemon, _router, _dir) = make_daemon(&mock).await;
     let (a, b) = tokio::join!(
@@ -1069,7 +1069,7 @@ async fn test_upload_fails_closed_when_client_unavailable() {
 async fn test_upload_from_resumed_session_is_encrypted() {
     let mock = MockServer::start().await;
     mount_crypto_noise(&mock).await;
-    mount_whoami(&mock, whoami_ok(), 1).await;
+    mount_whoami(&mock, whoami_ok(), 2).await; // lookup + re-check under the user lock
     Mock::given(method("POST"))
         .and(path("/_matrix/media/v3/upload"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({"content_uri": "mxc://h/abc"})))
@@ -1099,7 +1099,7 @@ async fn test_upload_from_resumed_session_is_encrypted() {
 async fn test_logout_as_first_request_leaves_no_saved_session() {
     let mock = MockServer::start().await;
     mount_crypto_noise(&mock).await;
-    mount_whoami(&mock, whoami_ok(), 1).await;
+    mount_whoami(&mock, whoami_ok(), 2).await; // lookup + re-check under the user lock
     Mock::given(method("POST"))
         .and(path("/_matrix/client/v3/logout"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
@@ -1154,6 +1154,10 @@ fn whoami_device(device_id: &str) -> ResponseTemplate {
 fn token_rejected(soft_logout: bool) -> ResponseTemplate {
     ResponseTemplate::new(401)
         .set_body_json(json!({"errcode": "M_UNKNOWN_TOKEN", "soft_logout": soft_logout}))
+}
+
+fn some(sessions: Vec<(String, String, String)>) -> Vec<(String, String, Option<String>)> {
+    sessions.into_iter().map(|(u, d, t)| (u, d, Some(t))).collect()
 }
 
 async fn saved_token(daemon: &ProxyDaemon, device_id: &str) -> Option<String> {
@@ -1425,7 +1429,7 @@ async fn test_restore_selection_keeps_listed_device_with_rejected_token() {
     mount_devices_for(&mock, "t2", &["DEVICE1", "DEVICE2"]).await;
 
     let sessions = daemon.store.load_session_tokens("test").await.unwrap();
-    daemon.select_sessions_to_restore(sessions).await;
+    daemon.select_sessions_to_restore(some(sessions)).await;
     assert_eq!(saved_token(&daemon, "DEVICE1").await.as_deref(), Some("t1"));
 }
 
@@ -1527,12 +1531,66 @@ async fn test_restore_selection_purges_dead_legacy_device() {
     mount_devices_for(&mock, "t2", &["DEVICE2"]).await;
 
     let sessions = daemon.store.load_session_tokens("test").await.unwrap();
-    let selected = daemon.select_sessions_to_restore(sessions).await;
+    let selected = daemon.select_sessions_to_restore(some(sessions)).await;
 
     let picked: Vec<(&str, &str)> =
         selected.iter().map(|(u, d, _)| (u.as_str(), d.as_str())).collect();
     assert_eq!(picked, vec![("@alice:localhost", "DEVICE2"), ("@bob:localhost", "DEVICE3")]);
     assert_eq!(saved_token(&daemon, "DEVICE1").await, None);
+}
+
+/// A request with a new token for the served device whose whoami finished
+/// just before a logout of that device must not bring the device back.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_logout_racing_auto_create_stays_logged_out() {
+    let mock = MockServer::start().await;
+    mount_crypto_noise(&mock).await;
+    let (daemon, router, dir) = make_daemon(&mock).await;
+    let router = do_login(router, &mock).await;
+    let crypto_dir =
+        pantalaimon::client::crypto_store_dir(dir.path(), "@alice:localhost", "DEVICE1");
+
+    // First whoami for T2 (before the user lock) is valid but slow; by the
+    // re-check the logout has invalidated it.
+    Mock::given(method("GET"))
+        .and(path("/_matrix/client/v3/account/whoami"))
+        .and(header("authorization", "Bearer syt_t2"))
+        .respond_with(whoami_device("DEVICE1").set_delay(Duration::from_millis(300)))
+        .up_to_n_times(1)
+        .mount(&mock)
+        .await;
+    mount_whoami_for(&mock, "syt_t2", token_rejected(false)).await;
+    Mock::given(method("POST"))
+        .and(path("/_matrix/client/v3/logout"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+        .mount(&mock)
+        .await;
+
+    let (lookup, resp) = tokio::join!(daemon.lookup_client("syt_t2"), async {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        router.oneshot(post("/_matrix/client/v3/logout", T1)).await.unwrap()
+    });
+    assert_eq!(resp.status(), 200);
+    assert!(matches!(lookup, ClientLookup::NotAuthenticated));
+    assert!(daemon.pan_clients.get("@alice:localhost").is_none());
+    assert_eq!(saved_token(&daemon, "DEVICE1").await, None);
+    assert!(!crypto_dir.exists());
+}
+
+/// A legacy multi-device user whose newest device's token can't be read
+/// (keyring down) gets nothing restored, rather than the older device.
+#[tokio::test]
+async fn test_restore_selection_skips_user_with_unreadable_token() {
+    let mock = MockServer::start().await;
+    let (daemon, _router, _dir) = make_daemon(&mock).await;
+    let sessions = vec![
+        ("@alice:localhost".to_owned(), "DEVICE1".to_owned(), Some("t1".to_owned())),
+        ("@alice:localhost".to_owned(), "DEVICE2".to_owned(), None),
+        ("@bob:localhost".to_owned(), "DEVICE3".to_owned(), Some("t3".to_owned())),
+    ];
+    let selected = daemon.select_sessions_to_restore(sessions).await;
+    let picked: Vec<&str> = selected.iter().map(|(_, d, _)| d.as_str()).collect();
+    assert_eq!(picked, vec!["DEVICE3"]);
 }
 
 /// When more than one legacy device may still be alive (here an older one
@@ -1551,7 +1609,7 @@ async fn test_restore_selection_keeps_ambiguous_legacy_devices() {
     mount_whoami_for(&mock, "t2", token_rejected(true)).await;
 
     let sessions = daemon.store.load_session_tokens("test").await.unwrap();
-    let selected = daemon.select_sessions_to_restore(sessions).await;
+    let selected = daemon.select_sessions_to_restore(some(sessions)).await;
 
     assert_eq!(selected.len(), 1);
     assert_eq!(selected[0].1, "DEVICE1");

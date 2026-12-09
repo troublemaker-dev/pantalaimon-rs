@@ -406,23 +406,41 @@ impl ProxyDaemon {
     /// of the rest (valid, expired-but-alive, or unknown because whoami
     /// failed) the most recently created is restored. If more than one may
     /// still be alive, the others are kept on disk and a warning names them.
+    ///
+    /// A `None` token is a session whose token could not be read (keyring
+    /// unavailable). If a user with several saved devices has one of those,
+    /// nothing is restored for that user: the unreadable one may be the
+    /// device in use, and restoring another would get it refused as a
+    /// second device. Its first request auto-creates the right client.
     pub async fn select_sessions_to_restore(
         &self,
-        sessions: Vec<(String, String, String)>,
+        sessions: Vec<(String, String, Option<String>)>,
     ) -> Vec<(String, String, String)> {
-        let mut by_user: indexmap::IndexMap<String, Vec<(String, String)>> =
+        let mut by_user: indexmap::IndexMap<String, Vec<(String, Option<String>)>> =
             indexmap::IndexMap::new();
         for (user_id, device_id, token) in sessions {
             by_user.entry(user_id).or_default().push((device_id, token));
         }
 
         let mut selected = Vec::new();
-        for (user_id, mut devices) in by_user {
+        for (user_id, devices) in by_user {
             if devices.len() == 1 {
-                let (device_id, token) = devices.pop().unwrap();
-                selected.push((user_id, device_id, token));
+                if let Some((device_id, Some(token))) = devices.into_iter().next() {
+                    selected.push((user_id, device_id, token));
+                }
                 continue;
             }
+            if devices.iter().any(|(_, t)| t.is_none()) {
+                let devices: Vec<&str> = devices.iter().map(|(d, _)| d.as_str()).collect();
+                warn!(
+                    %user_id, ?devices,
+                    "Several saved devices and not every token could be read; not \
+                     restoring any. The device in use is set up on its first request."
+                );
+                continue;
+            }
+            let devices: Vec<(String, String)> =
+                devices.into_iter().map(|(d, t)| (d, t.unwrap_or_default())).collect();
 
             let checks =
                 futures_util::future::join_all(devices.iter().map(|(_, t)| self.whoami(t))).await;
@@ -751,6 +769,16 @@ impl ProxyDaemon {
         // ement reused its stored token).  Create a client on the fly so
         // crypto works immediately, and persist the session so the next
         // restart restores it properly without this whoami call.
+        // whoami ran before the user lock. A logout of this device may have
+        // run in between (it removes the client, so this branch is reached,
+        // and deletes the crypto store); creating a client now would bring
+        // the logged-out device back. Check the token again under the lock.
+        match self.whoami(token).await {
+            Whoami::Valid { user_id: u, device_id: d } if u == user_id && d == device_id => {}
+            Whoami::Rejected { .. } => return ClientLookup::NotAuthenticated,
+            _ => return ClientLookup::Unavailable { user_id: Some(user_id) },
+        }
+
         info!(%user_id, %device_id, "auto-creating PanClient for resumed session");
 
         let client = match crate::client::PanClient::new(
