@@ -36,7 +36,7 @@ http = { workspace = true }
 url = { workspace = true }
 indexmap = { workspace = true }
 
-zbus = { version = "4", default-features = false, features = ["tokio"], optional = true }
+zbus = { version = "6", default-features = false, features = ["tokio", "service"], optional = true }
 
 matrix-sdk-crypto = { workspace = true }
 matrix-sdk-sqlite = { workspace = true }
