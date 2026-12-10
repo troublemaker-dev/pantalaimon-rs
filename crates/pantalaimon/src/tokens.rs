@@ -990,9 +990,13 @@ mod tests {
 
         let started = Instant::now();
         save(&store, ks, true, U, D, "new").await.unwrap();
-        assert!(started.elapsed() < KEYRING_TIMEOUT / 2, "did not fail fast");
+        // The second save never reached the keyring: that is the fail-fast
+        // proof. The elapsed check only rules out waiting on the hung call
+        // (which would take at least KEYRING_TIMEOUT); a tighter bound also
+        // times the pan.db fallback write and flaked on slow CI runners.
+        assert_eq!(ks.calls.load(Ordering::SeqCst), 1, "second save reached the keyring");
+        assert!(started.elapsed() < KEYRING_TIMEOUT, "did not fail fast");
         assert_eq!(db_token(&store).await.as_deref(), Some("new"));
-        assert_eq!(ks.calls.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]
