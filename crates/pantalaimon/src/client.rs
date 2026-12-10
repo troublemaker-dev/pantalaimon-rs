@@ -216,6 +216,9 @@ pub struct ClientSyncGuard {
 impl Drop for ClientSyncGuard {
     fn drop(&mut self) {
         *self.client.last_client_sync.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
+        // A client is syncing, so a pending kick is moot: its next sync
+        // delivers what the kick was waiting for.
+        self.client.fallback_kicked.store(false, Ordering::SeqCst);
         self.client.client_syncs_in_flight.fetch_sub(1, Ordering::SeqCst);
     }
 }
