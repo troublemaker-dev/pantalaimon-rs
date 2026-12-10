@@ -11,6 +11,7 @@ use std::{
 };
 
 use anyhow::{Context, Result};
+use bytes::Bytes;
 use dashmap::DashMap;
 use matrix_sdk_crypto::{
     AttachmentDecryptor, AttachmentEncryptor, CrossSigningKeyExport, CrossSigningStatus,
@@ -328,6 +329,21 @@ struct ToDeviceOutcome {
     /// stored this batch's to-device events, so the sync position must not
     /// move past it (the homeserver would delete them).
     received: bool,
+}
+
+/// The parts of an initial `/sync` response pantalaimon reads (a targeted
+/// deserialize: the room payload is skipped, not built).
+#[derive(Deserialize)]
+struct InitialSyncToDevice {
+    next_batch: String,
+    #[serde(default)]
+    to_device: InitialToDeviceSection,
+}
+
+#[derive(Deserialize, Default)]
+struct InitialToDeviceSection {
+    #[serde(default)]
+    events: Vec<Value>,
 }
 
 /// One fetched fallback `/sync` response.
@@ -844,21 +860,36 @@ impl PanClient {
     }
 
     /// After a successful initial client sync, which pantalaimon passes
-    /// through without processing: `events` are its to-device events, which
-    /// the client now has. Drop queued copies of exactly those (the fallback
-    /// may have queued them while the homeserver still held them), and
-    /// remember them under the initial `next_batch`, so that if the fallback
-    /// queues them again before the client's next sync, that sync (with
-    /// `since` = `next_batch`) acknowledges them. Only keys the body
-    /// actually carried are dropped: nothing the homeserver already deleted
-    /// is lost.
-    pub async fn note_initial_sync(&self, next_batch: &str, events: &[Value]) {
-        let keys: Vec<String> = events.iter().filter_map(to_device_key).collect();
-        self.remember_client_response_keys(next_batch, keys.clone());
+    /// through without processing: `body` is its response, which the
+    /// client now has. Drop queued copies of exactly its to-device events
+    /// (the fallback may have queued them while the homeserver still held
+    /// them), and remember them under the initial `next_batch`, so that if
+    /// the fallback queues them again before the client's next sync, that
+    /// sync (with `since` = `next_batch`) acknowledges them. Only keys the
+    /// body actually carried are dropped: nothing the homeserver already
+    /// deleted is lost.
+    ///
+    /// Runs after the response is handed to the client. `to_device_lock` is
+    /// taken before parsing, so the client's next sync (whose queue
+    /// delivery takes it too) waits for this instead of delivering the
+    /// copies. The parse scans the whole body (it can be hundreds of MB),
+    /// so it runs on a blocking thread.
+    pub async fn note_initial_sync(&self, body: Bytes) {
+        let _guard = self.to_device_lock.lock().await;
+        let parsed = tokio::task::spawn_blocking(move || {
+            serde_json::from_slice::<InitialSyncToDevice>(&body).ok()
+        })
+        .await
+        .ok()
+        .flatten();
+        let Some(InitialSyncToDevice { next_batch, to_device }) = parsed else {
+            return;
+        };
+        let keys: Vec<String> = to_device.events.iter().filter_map(to_device_key).collect();
+        self.remember_client_response_keys(&next_batch, keys.clone());
         if keys.is_empty() {
             return;
         }
-        let _guard = self.to_device_lock.lock().await;
         if let Err(e) = self
             .store
             .drop_queued_client_to_device(&self.server_conf.name, &self.user_id, &self.device_id, keys)
@@ -3404,7 +3435,8 @@ mod fallback_sync_tests {
         // (already deleted upstream).
         queue(vec![olm_event("carried"), olm_event("only_queued")]).await;
 
-        client.note_initial_sync("I", &[olm_event("carried")]).await;
+        let initial = json!({"next_batch": "I", "rooms": {"join": {}}, "to_device": {"events": [olm_event("carried")]}});
+        client.note_initial_sync(Bytes::from(serde_json::to_vec(&initial).unwrap())).await;
         // The fallback, idle after the initial sync, takes "carried" again.
         queue(vec![olm_event("carried")]).await;
 

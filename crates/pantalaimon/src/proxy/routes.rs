@@ -378,20 +378,6 @@ async fn forward_post(
 // Sync  — decrypt incoming events
 // ---------------------------------------------------------------------------
 
-/// The parts of an initial `/sync` response pantalaimon reads.
-#[derive(serde::Deserialize)]
-struct InitialSyncToDevice {
-    next_batch: String,
-    #[serde(default)]
-    to_device: InitialToDeviceSection,
-}
-
-#[derive(serde::Deserialize, Default)]
-struct InitialToDeviceSection {
-    #[serde(default)]
-    events: Vec<serde_json::Value>,
-}
-
 pub async fn sync(
     State(daemon): State<Arc<ProxyDaemon>>,
     req: Request,
@@ -417,9 +403,8 @@ pub async fn sync(
         let _sync_guard = registered.as_ref().map(|c| c.client_sync_guard());
         // Sent (or dropped) when this request ends: releases the guard the
         // background task below takes on a client it creates, and hands it
-        // the `next_batch` and to-device events of a successful response.
-        let (request_done, request_done_rx) =
-            tokio::sync::oneshot::channel::<Option<(String, Vec<serde_json::Value>)>>();
+        // the body of a successful response.
+        let (request_done, request_done_rx) = tokio::sync::oneshot::channel::<Bytes>();
         debug!("initial sync — proxy-passing without processing");
         // Trigger PanClient creation in the background while the homeserver
         // is generating the (potentially slow) full-state response.  Without
@@ -438,8 +423,8 @@ pub async fn sync(
                 let _guard = client.as_ref().filter(|_| !already_guarded).map(|c| c.client_sync_guard());
                 // The client now has this initial sync's to-device events;
                 // see `PanClient::note_initial_sync`.
-                if let (Ok(Some((next_batch, events))), Some(client)) = (request_done_rx.await, &client) {
-                    client.note_initial_sync(&next_batch, &events).await;
+                if let (Ok(body), Some(client)) = (request_done_rx.await, &client) {
+                    client.note_initial_sync(body).await;
                 }
             });
         }
@@ -447,14 +432,12 @@ pub async fn sync(
         if !resp.status().is_success() {
             return Ok(resp);
         }
-        // `forward_request` buffered the body; read its to-device events
-        // (a targeted deserialize skips the room payload) and hand the
-        // same bytes on.
+        // `forward_request` buffered the body. Hand the client the bytes at
+        // once; the background task reads their to-device events (a
+        // refcounted clone, no copy).
         let (resp_parts, resp_body) = resp.into_parts();
         let bytes = axum::body::to_bytes(resp_body, usize::MAX).await.map_err(|_| AppError::Body)?;
-        if let Ok(initial) = serde_json::from_slice::<InitialSyncToDevice>(&bytes) {
-            let _ = request_done.send(Some((initial.next_batch, initial.to_device.events)));
-        }
+        let _ = request_done.send(bytes.clone());
         return Ok(Response::from_parts(resp_parts, Body::from(bytes)));
     }
 
