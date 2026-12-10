@@ -396,14 +396,14 @@ pub async fn sync(
         .map(|q| !q.split('&').any(|kv| kv.starts_with("since=")))
         .unwrap_or(true);
 
-    // While a client sync (initial or not) is in flight, pantalaimon's own
-    // fallback sync stays off (see `PanClient::fallback_sync_loop`).
-    let _sync_guard = token
-        .as_deref()
-        .and_then(|t| daemon.registered_client(t))
-        .map(|c| c.client_sync_guard());
-
+    // While a client sync is in flight, pantalaimon's own fallback sync
+    // stays off (see `PanClient::fallback_sync_loop`).
     if is_initial_sync {
+        // Not processed, so the already-registered client is enough here.
+        let _sync_guard = token
+            .as_deref()
+            .and_then(|t| daemon.registered_client(t))
+            .map(|c| c.client_sync_guard());
         debug!("initial sync — proxy-passing without processing");
         // Trigger PanClient creation in the background while the homeserver
         // is generating the (potentially slow) full-state response.  Without
@@ -415,6 +415,16 @@ pub async fn sync(
         }
         return daemon.forward_request(req).await;
     }
+
+    // Resolve the client before forwarding, not after: a token not bound
+    // yet (the first sync after a token refresh) must hold the guard for
+    // the whole long-poll too. Otherwise the fallback could run alongside
+    // it, and this sync's `next_batch` could be older than the fallback's.
+    let client = match &token {
+        Some(tok) => daemon.resolve_client(tok).await,
+        None => None,
+    };
+    let _sync_guard = client.as_ref().map(|c| c.client_sync_guard());
 
     // Forward the sync request to the homeserver.
     let (parts, body) = req.into_parts();
@@ -442,8 +452,8 @@ pub async fn sync(
     debug!(elapsed_ms = t0.elapsed().as_millis(), body_bytes = resp_bytes.len(), "homeserver sync response received");
 
     if status.is_success() {
-        if let Some(tok) = token {
-            if let Some(client) = daemon.resolve_client(&tok).await {
+        {
+            if let Some(client) = &client {
                 let t_parse = std::time::Instant::now();
                 if let Ok(body_json) = serde_json::from_slice::<serde_json::Value>(&resp_bytes)
                 {

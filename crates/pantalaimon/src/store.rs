@@ -144,6 +144,9 @@ impl PanStore {
                 );
                 CREATE INDEX IF NOT EXISTS clienttodevicequeue_device
                     ON clienttodevicequeue(server, user_id, device_id);
+                -- Queueing a batch again (a retried fallback sync) is a no-op.
+                CREATE UNIQUE INDEX IF NOT EXISTS clienttodevicequeue_event
+                    ON clienttodevicequeue(server, user_id, device_id, event_key);
 
                 CREATE TABLE IF NOT EXISTS syncpositions (
                     server    TEXT NOT NULL,
@@ -552,7 +555,8 @@ impl PanStore {
     }
 
     /// Queue to-device events for one device's Matrix client, keeping at
-    /// most `cap` (oldest dropped). Skipped if `still_wanted` (called with
+    /// most `cap` (oldest dropped). An event already queued (same key) is
+    /// ignored, so queueing a batch again is harmless. Skipped if `still_wanted` (called with
     /// the database locked) returns `false`. Returns how many were dropped.
     pub async fn queue_client_to_device(
         &self,
@@ -573,7 +577,7 @@ impl PanStore {
             let tx = db.transaction()?;
             for (key, event) in events {
                 tx.execute(
-                    "INSERT INTO clienttodevicequeue(server, user_id, device_id, event_key, event)
+                    "INSERT OR IGNORE INTO clienttodevicequeue(server, user_id, device_id, event_key, event)
                      VALUES(?1, ?2, ?3, ?4, ?5)",
                     params![ids[0], ids[1], ids[2], key, serde_json::to_string(&event)?],
                 )?;

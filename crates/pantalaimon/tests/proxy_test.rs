@@ -2200,3 +2200,34 @@ async fn test_fallback_sync_pauses_for_initial_client_sync() {
         "no fallback sync while an initial client sync is in flight"
     );
 }
+
+/// A client sync with a token pantalaimon hasn't bound yet (the first sync
+/// after a token refresh) also keeps the fallback sync off for its whole
+/// long-poll: the client is resolved before the request is forwarded.
+#[tokio::test]
+async fn test_fallback_sync_pauses_for_client_sync_with_new_token() {
+    let mock = MockServer::start().await;
+    mount_crypto_noise(&mock).await;
+    mount_sync_echo(&mock, Duration::from_millis(400)).await;
+    mount_whoami_for(&mock, "syt_refreshed", whoami_device("DEVICE1")).await;
+    mount_whoami_for(&mock, "syt_test_token", whoami_device("DEVICE1")).await;
+    let (daemon, router, _dir) = make_daemon(&mock).await;
+    let router = do_login(router, &mock).await;
+
+    let req = Request::builder()
+        .uri("/_matrix/client/v3/sync?since=c1&timeout=0")
+        .header("Authorization", "Bearer syt_refreshed")
+        .body(Body::empty())
+        .unwrap();
+    let in_flight = tokio::spawn(router.oneshot(req));
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let client = daemon.pan_clients.get("@alice:localhost").unwrap().clone();
+    client.set_fallback_sync_idle(Duration::from_millis(50));
+
+    let resp = in_flight.await.unwrap().unwrap();
+    assert_eq!(resp.status(), 200);
+    assert!(
+        fallback_syncs(&mock).await.is_empty(),
+        "no fallback sync while a client sync with a new token is in flight"
+    );
+}

@@ -217,6 +217,9 @@ pub struct PanClient {
     /// Test hook: make `receive_sync_changes` fail.
     #[cfg(test)]
     fail_receive_sync_changes: AtomicBool,
+    /// Test hook: make `queue_for_client` fail.
+    #[cfg(test)]
+    fail_queue_for_client: AtomicBool,
 }
 
 /// How many processed to-device events [`SeenToDevice`] remembers. A sync
@@ -405,6 +408,8 @@ impl PanClient {
             to_device_lock: AsyncMutex::new(()),
             #[cfg(test)]
             fail_receive_sync_changes: AtomicBool::new(false),
+            #[cfg(test)]
+            fail_queue_for_client: AtomicBool::new(false),
         })
     }
 
@@ -688,9 +693,13 @@ impl PanClient {
 
     /// Queue to-device events a fallback sync took for the Matrix client.
     /// Call with `to_device_lock` held.
-    async fn queue_for_client(&self, events: Vec<(Option<String>, Value)>) {
+    async fn queue_for_client(&self, events: Vec<(Option<String>, Value)>) -> Result<()> {
+        #[cfg(test)]
+        if self.fail_queue_for_client.load(Ordering::SeqCst) {
+            anyhow::bail!("injected queue failure");
+        }
         let stop = self.stop_tx.subscribe();
-        match self
+        let dropped = self
             .store
             .queue_client_to_device(
                 &self.server_conf.name,
@@ -700,15 +709,14 @@ impl PanClient {
                 CLIENT_TO_DEVICE_QUEUE_CAP,
                 move || !*stop.borrow(),
             )
-            .await
-        {
-            Ok(0) => {}
-            Ok(dropped) => warn!(
+            .await?;
+        if dropped > 0 {
+            warn!(
                 user_id = %self.user_id, dropped,
                 "no client synced for a long time; dropped the oldest to-device events queued for it"
-            ),
-            Err(e) => warn!(user_id = %self.user_id, "cannot queue to-device events for the client: {e}"),
+            );
         }
+        Ok(())
     }
 
     /// Add the to-device events the fallback sync took to a client sync
@@ -856,9 +864,11 @@ impl PanClient {
     ///
     /// `queue_for_client` (fallback syncs): the homeserver won't deliver
     /// these to-device events to the Matrix client any more once the
-    /// fallback moves past them, so queue the new ones for it. Done in the
-    /// same locked step that records them as processed, so a client sync
-    /// either sees them recorded and queued, or neither.
+    /// fallback moves past them, so queue the new ones for it. Queued before
+    /// the OlmMachine gets them, in the same locked step: if queueing fails,
+    /// the OlmMachine doesn't get them either and the outcome says not
+    /// received, so the position stays and the batch is fetched again.
+    /// Queueing is idempotent, so a retry after a failed receive is safe.
     async fn process_sync_keyed(&self, body: &mut Value, queue_for_client: bool) -> Result<ToDeviceOutcome> {
         let t0 = std::time::Instant::now();
         // Step 0 — drop to-device events another sync already processed.
@@ -900,12 +910,20 @@ impl PanClient {
             unused_fallback_keys: None,
             next_batch_token: next_batch,
         };
-        let receive_result: Result<()> = self
-            .olm
-            .receive_sync_changes(sync_changes, &decryption_settings)
-            .await
-            .map(|_| ())
-            .map_err(Into::into);
+        let queued = if queue_for_client && !new_events.is_empty() {
+            self.queue_for_client(new_events.clone()).await
+        } else {
+            Ok(())
+        };
+        let receive_result: Result<()> = match queued {
+            Err(e) => Err(e.context("cannot queue to-device events for the client")),
+            Ok(()) => self
+                .olm
+                .receive_sync_changes(sync_changes, &decryption_settings)
+                .await
+                .map(|_| ())
+                .map_err(Into::into),
+        };
         #[cfg(test)]
         let receive_result = if self.fail_receive_sync_changes.load(Ordering::SeqCst) {
             Err(anyhow::anyhow!("injected receive_sync_changes failure"))
@@ -915,9 +933,6 @@ impl PanClient {
         let to_device_received = receive_result.is_ok();
         match receive_result {
             Ok(()) => {
-                if queue_for_client && !new_events.is_empty() {
-                    self.queue_for_client(new_events.clone()).await;
-                }
                 // Only now are these events processed; a retry of a sync
                 // that failed before this point feeds them again.
                 let mut seen = self.seen_to_device.lock().unwrap_or_else(|e| e.into_inner());
@@ -926,7 +941,7 @@ impl PanClient {
                 }
             }
             Err(e) => {
-                warn!("OlmMachine receive_sync_changes: {e}");
+                warn!("to-device events not processed: {e:#}");
                 to_device_keys.clear();
             }
         }
@@ -2987,6 +3002,62 @@ mod fallback_sync_tests {
         let outcome = client.process_sync_keyed(&mut retry.body, true).await.unwrap();
         assert_eq!(outcome.keys.len(), 1, "the retried event is not dropped as seen");
         assert!(outcome.received);
+    }
+
+    async fn queued(client: &PanClient) -> usize {
+        client
+            .store
+            .ack_and_take_client_to_device("test", "@alice:localhost", "DEVICE1", None, "peek")
+            .await
+            .unwrap()
+            .len()
+    }
+
+    /// If the fallback can't queue a batch for the client, the OlmMachine
+    /// doesn't get it either, and the position stays put: the retry
+    /// queues and feeds it.
+    #[tokio::test]
+    async fn failed_queue_keeps_fallback_position_and_retries() {
+        let mock = MockServer::start().await;
+        let dir = tempfile::TempDir::new().unwrap();
+        let client = make_client(&mock, dir.path()).await;
+        client.record_sync_token("s1");
+        let batch = || FallbackSync {
+            body: json!({"next_batch": "fb1", "to_device": {"events": [olm_event("q1")]}}),
+            since: Some("s1".to_owned()),
+            next_batch: "fb1".to_owned(),
+        };
+
+        client.fail_queue_for_client.store(true, Ordering::SeqCst);
+        assert!(client.process_fallback_sync(batch()).await.is_err());
+        assert_eq!(current(&client).as_deref(), Some("s1"), "position not advanced");
+        assert_eq!(queued(&client).await, 0);
+
+        client.fail_queue_for_client.store(false, Ordering::SeqCst);
+        client.process_fallback_sync(batch()).await.unwrap();
+        assert_eq!(current(&client).as_deref(), Some("fb1"));
+        assert_eq!(queued(&client).await, 1, "the retry queued the event");
+    }
+
+    /// A batch queued before a failed receive is queued only once when the
+    /// retry succeeds.
+    #[tokio::test]
+    async fn retry_after_failed_receive_does_not_queue_twice() {
+        let mock = MockServer::start().await;
+        let dir = tempfile::TempDir::new().unwrap();
+        let client = make_client(&mock, dir.path()).await;
+        client.record_sync_token("s1");
+        let batch = || FallbackSync {
+            body: json!({"next_batch": "fb1", "to_device": {"events": [olm_event("q2")]}}),
+            since: Some("s1".to_owned()),
+            next_batch: "fb1".to_owned(),
+        };
+
+        client.fail_receive_sync_changes.store(true, Ordering::SeqCst);
+        assert!(client.process_fallback_sync(batch()).await.is_err());
+        client.fail_receive_sync_changes.store(false, Ordering::SeqCst);
+        client.process_fallback_sync(batch()).await.unwrap();
+        assert_eq!(queued(&client).await, 1);
     }
 
     /// A client sync whose to-device events the OlmMachine failed to take
