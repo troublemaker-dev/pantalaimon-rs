@@ -2076,12 +2076,27 @@ fn olm_to_device(body: &str) -> Value {
     })
 }
 
+/// Bodies (the `ciphertext.alicecurve.body` field) of the to-device events
+/// in a sync response.
+fn to_device_bodies(body: &Value) -> Vec<String> {
+    body["to_device"]["events"]
+        .as_array()
+        .map(|events| {
+            events
+                .iter()
+                .filter_map(|e| e["content"]["ciphertext"]["alicecurve"]["body"].as_str())
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 /// The homeserver keeps the fallback's last batch until a sync sends a
 /// `since` past it, so a client resuming from an older `since` gets those
-/// to-device events again. pantalaimon feeds each to the OlmMachine once:
-/// the replayed one is dropped, a new one in the same response is kept.
+/// to-device events again. The client still gets them (once), alongside
+/// new ones; only the OlmMachine input skips what it already took.
 #[tokio::test]
-async fn test_client_sync_drops_to_device_events_fallback_processed() {
+async fn test_client_sync_keeps_to_device_events_fallback_processed() {
     let mock = MockServer::start().await;
     mount_crypto_noise(&mock).await;
     Mock::given(method("GET"))
@@ -2110,9 +2125,52 @@ async fn test_client_sync_drops_to_device_events_fallback_processed() {
     let resp = router.oneshot(client_sync("c0")).await.unwrap();
     assert_eq!(resp.status(), 200);
     let body = body_json(resp).await;
-    let events = body["to_device"]["events"].as_array().unwrap();
-    assert_eq!(events.len(), 1, "only the event not yet processed is kept: {events:?}");
-    assert_eq!(events[0]["content"]["ciphertext"]["alicecurve"]["body"], "new");
+    assert_eq!(to_device_bodies(&body), ["replayed", "new"], "each event once");
+}
+
+/// To-device events the fallback sync took (and the homeserver therefore
+/// deleted) are queued for the client: added to its sync responses until it
+/// acknowledges one by syncing from that response's `next_batch`.
+#[tokio::test]
+async fn test_fallback_to_device_events_are_queued_for_client() {
+    let mock = MockServer::start().await;
+    mount_crypto_noise(&mock).await;
+    Mock::given(method("GET"))
+        .and(path("/_matrix/client/v3/sync"))
+        .respond_with(|req: &wiremock::Request| {
+            let is_fallback = req.url.query_pairs().any(|(k, _)| k == "filter");
+            let since = req.url.query_pairs().find(|(k, _)| k == "since").map(|(_, v)| v.into_owned());
+            // The fallback's first sync takes "taken"; the homeserver has
+            // nothing for anyone after that.
+            let events = if is_fallback && since.is_none() { vec![olm_to_device("taken")] } else { vec![] };
+            // `_`, not `+`: a raw `+` in a query string decodes as a space.
+            let next = format!("{}_n", since.unwrap_or_default());
+            ResponseTemplate::new(200)
+                .set_body_json(json!({"next_batch": next, "to_device": {"events": events}}))
+                .set_delay(Duration::from_millis(30))
+        })
+        .mount(&mock)
+        .await;
+    let (daemon, router, _dir) = make_daemon(&mock).await;
+    let router = do_login(router, &mock).await;
+
+    let client = daemon.pan_clients.get("@alice:localhost").unwrap().clone();
+    client.set_fallback_sync_idle(Duration::from_millis(10));
+    wait_for_fallback_syncs(&mock, 2).await;
+
+    // The client comes back from its old position: the homeserver has
+    // nothing, but the queued event is delivered.
+    let body = body_json(router.clone().oneshot(client_sync("c0")).await.unwrap()).await;
+    assert_eq!(to_device_bodies(&body), ["taken"]);
+    assert_eq!(body["next_batch"], "c0_n");
+
+    // A retry from the same position gets it again (not acknowledged).
+    let body = body_json(router.clone().oneshot(client_sync("c0")).await.unwrap()).await;
+    assert_eq!(to_device_bodies(&body), ["taken"]);
+
+    // Syncing from the response's next_batch acknowledges it.
+    let body = body_json(router.oneshot(client_sync("c0_n")).await.unwrap()).await;
+    assert!(to_device_bodies(&body).is_empty(), "acknowledged events are not delivered again");
 }
 
 /// An initial client sync (no `since`) also keeps the fallback sync off;

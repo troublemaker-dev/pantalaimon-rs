@@ -233,7 +233,8 @@ const SEEN_TO_DEVICE_CAP: usize = 1024;
 /// fallback ran, or a client sync that starts after a fallback fetch came
 /// back. Feeding those to the OlmMachine twice would make replayed Olm
 /// messages fail to decrypt (which can mark the session wedged) and emit a
-/// second `SasInvite`; `process_sync` drops them instead.
+/// second `SasInvite`, so `process_sync` leaves them out of the OlmMachine
+/// input. The client's response keeps them.
 #[derive(Default)]
 struct SeenToDevice {
     order: std::collections::VecDeque<String>,
@@ -265,6 +266,10 @@ impl SeenToDevice {
         true
     }
 }
+
+/// Most to-device events kept queued for the Matrix client (see
+/// `PanClient::deliver_queued_to_device`); the oldest are dropped beyond.
+const CLIENT_TO_DEVICE_QUEUE_CAP: usize = 1000;
 
 /// How many of the most recent [`SeenToDevice`] keys are saved with the
 /// sync position, so the dedupe survives a restart. Covers the last
@@ -635,7 +640,7 @@ impl PanClient {
     /// save the new position.
     async fn process_fallback_sync(self: &Arc<Self>, sync: FallbackSync) -> Result<()> {
         let FallbackSync { mut body, since, next_batch } = sync;
-        let outcome = self.process_sync_keyed(&mut body).await?;
+        let outcome = self.process_sync_keyed(&mut body, true).await?;
         self.clone().run_post_sync_tasks().await;
         if !outcome.received {
             // Keep the position: the next fallback sync (after the loop's
@@ -653,11 +658,18 @@ impl PanClient {
     /// recorded as seen but never received, or received but never saved.
     /// Returns the processed body (or the error), and `None` if the task
     /// panicked.
-    pub async fn process_client_sync(self: &Arc<Self>, mut body: Value) -> Option<(Value, Result<()>)> {
+    pub async fn process_client_sync(
+        self: &Arc<Self>,
+        since: Option<String>,
+        mut body: Value,
+    ) -> Option<(Value, Result<()>)> {
         let client = self.clone();
         tokio::spawn(async move {
             let next_batch = body.get("next_batch").and_then(|v| v.as_str()).map(str::to_owned);
-            let result = client.process_sync_keyed(&mut body).await;
+            let result = client.process_sync_keyed(&mut body, false).await;
+            if let (Ok(_), Some(next_batch)) = (&result, &next_batch) {
+                client.deliver_queued_to_device(since.as_deref(), next_batch, &mut body).await;
+            }
             if let (Ok(outcome), Some(next_batch)) = (&result, next_batch) {
                 // If the OlmMachine didn't take the to-device events, don't
                 // record the position: the fallback sync must not continue
@@ -672,6 +684,81 @@ impl PanClient {
         })
         .await
         .ok()
+    }
+
+    /// Queue to-device events a fallback sync took for the Matrix client.
+    /// Call with `to_device_lock` held.
+    async fn queue_for_client(&self, events: Vec<(Option<String>, Value)>) {
+        let stop = self.stop_tx.subscribe();
+        match self
+            .store
+            .queue_client_to_device(
+                &self.server_conf.name,
+                &self.user_id,
+                &self.device_id,
+                events,
+                CLIENT_TO_DEVICE_QUEUE_CAP,
+                move || !*stop.borrow(),
+            )
+            .await
+        {
+            Ok(0) => {}
+            Ok(dropped) => warn!(
+                user_id = %self.user_id, dropped,
+                "no client synced for a long time; dropped the oldest to-device events queued for it"
+            ),
+            Err(e) => warn!(user_id = %self.user_id, "cannot queue to-device events for the client: {e}"),
+        }
+    }
+
+    /// Add the to-device events the fallback sync took to a client sync
+    /// response (`since` = the request's `since`, `next_batch` = the
+    /// response's), before the homeserver's own.
+    ///
+    /// The homeserver deletes a to-device message once a later sync sends a
+    /// `since` past it, so events the fallback sync took never reach the
+    /// client from the homeserver. They are queued instead
+    /// (`queue_for_client`) and handled the same way: added to every client
+    /// sync response until the client acknowledges one, by syncing with
+    /// `since` = that response's `next_batch`. An event the homeserver
+    /// delivered again in this response is not added twice.
+    async fn deliver_queued_to_device(&self, since: Option<&str>, next_batch: &str, body: &mut Value) {
+        let _guard = self.to_device_lock.lock().await;
+        let queued = match self
+            .store
+            .ack_and_take_client_to_device(&self.server_conf.name, &self.user_id, &self.device_id, since, next_batch)
+            .await
+        {
+            Ok(q) => q,
+            Err(e) => {
+                warn!(user_id = %self.user_id, "cannot read queued to-device events: {e}");
+                return;
+            }
+        };
+        if queued.is_empty() {
+            return;
+        }
+        let present: std::collections::HashSet<String> = body
+            .pointer("/to_device/events")
+            .and_then(|v| v.as_array())
+            .map(|events| events.iter().filter_map(to_device_key).collect())
+            .unwrap_or_default();
+        let mut events: Vec<Value> = queued
+            .into_iter()
+            .filter(|(key, _)| key.as_ref().is_none_or(|k| !present.contains(k)))
+            .map(|(_, event)| event)
+            .collect();
+        if events.is_empty() {
+            return;
+        }
+        debug!(user_id = %self.user_id, count = events.len(), "adding queued to-device events to client sync");
+        if !body.get("to_device").is_some_and(Value::is_object) {
+            body["to_device"] = json!({});
+        }
+        if let Some(existing) = body["to_device"].get("events").and_then(|v| v.as_array()) {
+            events.extend(existing.iter().cloned());
+        }
+        body["to_device"]["events"] = Value::Array(events);
     }
 
     /// Record `next_batch` as the sync position and, if `persist`, save it
@@ -730,59 +817,61 @@ impl PanClient {
     /// 4. Decrypts `m.room.encrypted` timeline events, replacing them with
     ///    their cleartext equivalents in the JSON.
     pub async fn process_sync(&self, body: &mut Value) -> Result<()> {
-        self.process_sync_keyed(body).await.map(|_| ())
+        self.process_sync_keyed(body, false).await.map(|_| ())
     }
 
 
 
-    /// Drop to-device events already processed (or repeated within this
-    /// batch) from `body`. Returns the keys of the events kept; the caller
-    /// records them once the OlmMachine has received them. Call with
-    /// `to_device_lock` held.
-    fn dedupe_to_device(&self, body: &mut Value) -> Vec<String> {
-        let Some(events) = body.pointer_mut("/to_device/events").and_then(|v| v.as_array_mut()) else {
+    /// The to-device events of `body` not processed yet (and not repeated
+    /// within it), with their keys. Only these go to the OlmMachine and the
+    /// verification scan; `body` itself is left alone, so the client still
+    /// gets every event. The caller records the keys once the OlmMachine
+    /// has received them. Call with `to_device_lock` held.
+    fn new_to_device_events(&self, body: &Value) -> Vec<(Option<String>, Value)> {
+        let Some(events) = body.pointer("/to_device/events").and_then(|v| v.as_array()) else {
             return Vec::new();
         };
-        let mut kept_keys: Vec<String> = Vec::new();
+        let mut new_events: Vec<(Option<String>, Value)> = Vec::new();
         let seen = self.seen_to_device.lock().unwrap_or_else(|e| e.into_inner());
-        events.retain(|event| match to_device_key(event) {
-            Some(key) => {
-                if !seen.contains(&key) && !kept_keys.contains(&key) {
-                    kept_keys.push(key);
-                    true
-                } else {
+        for event in events {
+            let key = to_device_key(event);
+            if let Some(k) = &key {
+                if seen.contains(k) || new_events.iter().any(|(nk, _)| nk.as_ref() == Some(k)) {
                     debug!(
                         event_type = event.get("type").and_then(|t| t.as_str()).unwrap_or(""),
-                        "dropping to-device event already processed"
+                        "to-device event already processed; not feeding it again"
                     );
-                    false
+                    continue;
                 }
             }
-            None => true,
-        });
-        kept_keys
+            new_events.push((key, event.clone()));
+        }
+        new_events
     }
 
     /// `process_sync`, reporting what happened to the to-device part (see
-    /// `dedupe_to_device`). A failed `receive_sync_changes` is reported in
-    /// the outcome rather than as `Err`, so the rest of the response (room
-    /// decryption) is still processed for the client.
-    async fn process_sync_keyed(&self, body: &mut Value) -> Result<ToDeviceOutcome> {
+    /// `new_to_device_events`). A failed `receive_sync_changes` is reported
+    /// in the outcome rather than as `Err`, so the rest of the response
+    /// (room decryption) is still processed for the client.
+    ///
+    /// `queue_for_client` (fallback syncs): the homeserver won't deliver
+    /// these to-device events to the Matrix client any more once the
+    /// fallback moves past them, so queue the new ones for it. Done in the
+    /// same locked step that records them as processed, so a client sync
+    /// either sees them recorded and queued, or neither.
+    async fn process_sync_keyed(&self, body: &mut Value, queue_for_client: bool) -> Result<ToDeviceOutcome> {
         let t0 = std::time::Instant::now();
         // Step 0 — drop to-device events another sync already processed.
         // The lock is held through step 2, so concurrent syncs feed each
         // event once and in order.
         let to_device_guard = self.to_device_lock.lock().await;
-        let mut to_device_keys = self.dedupe_to_device(body);
+        let new_events = self.new_to_device_events(body);
+        let mut to_device_keys: Vec<String> = new_events.iter().filter_map(|(k, _)| k.clone()).collect();
 
         // Step 1 — collect crypto inputs from the sync response
-        let to_device_events: Vec<Raw<AnyToDeviceEvent>> = body
-            .pointer("/to_device/events")
-            .and_then(|v| v.as_array())
-            .cloned()
-            .unwrap_or_default()
-            .into_iter()
-            .filter_map(|e| Some(Raw::from_json(to_raw_value(&e).ok()?)))
+        let to_device_events: Vec<Raw<AnyToDeviceEvent>> = new_events
+            .iter()
+            .filter_map(|(_, e)| Some(Raw::from_json(to_raw_value(e).ok()?)))
             .collect();
 
         let device_lists: DeviceLists = body
@@ -826,6 +915,9 @@ impl PanClient {
         let to_device_received = receive_result.is_ok();
         match receive_result {
             Ok(()) => {
+                if queue_for_client && !new_events.is_empty() {
+                    self.queue_for_client(new_events.clone()).await;
+                }
                 // Only now are these events processed; a retry of a sync
                 // that failed before this point feeds them again.
                 let mut seen = self.seen_to_device.lock().unwrap_or_else(|e| e.into_inner());
@@ -935,7 +1027,8 @@ impl PanClient {
         debug!(elapsed_ms = t_decrypt.elapsed().as_millis(), rooms = n_rooms, "decrypt loop");
 
         // Step 6 — detect new incoming verification requests
-        self.check_incoming_verifications(body).await;
+        let new_event_values: Vec<Value> = new_events.into_iter().map(|(_, e)| e).collect();
+        self.check_incoming_verifications(&new_event_values).await;
 
         // Steps 6-7 (check_pending_requests, check_sas_states) are also
         // deferred to run_post_sync_tasks.
@@ -2162,13 +2255,8 @@ impl PanClient {
 
     /// Scan to-device events in the sync body for incoming verification requests
     /// and emit a `SasInvite` signal for each new one.
-    async fn check_incoming_verifications(&self, body: &Value) {
-        let events = match body.pointer("/to_device/events").and_then(|v| v.as_array()) {
-            Some(e) => e.clone(),
-            None => return,
-        };
-
-        for event in &events {
+    async fn check_incoming_verifications(&self, events: &[Value]) {
+        for event in events {
             let event_type = event.get("type").and_then(|t| t.as_str()).unwrap_or("");
             if event_type.starts_with("m.key.verification") {
                 debug!(event_type, "to-device verification event received");
@@ -2785,7 +2873,8 @@ mod fallback_sync_tests {
     }
 
     /// After a restart, the keys saved with the last fallback batch still
-    /// drop that batch's to-device events when a client sync replays them.
+    /// keep that batch's to-device events from the OlmMachine when a client
+    /// sync replays them.
     #[tokio::test]
     async fn restored_batch_keys_drop_replayed_to_device_events() {
         let mock = MockServer::start().await;
@@ -2808,9 +2897,10 @@ mod fallback_sync_tests {
         client.stop_sync();
         assert_eq!(current(&client).as_deref(), Some("fb1"));
 
-        let mut body = json!({"next_batch": "c2", "to_device": {"events": [event]}});
-        client.process_sync(&mut body).await.unwrap();
-        assert_eq!(body["to_device"]["events"], json!([]), "replayed event dropped");
+        let mut body = json!({"next_batch": "c2", "to_device": {"events": [event.clone()]}});
+        let outcome = client.process_sync_keyed(&mut body, false).await.unwrap();
+        assert!(outcome.keys.is_empty(), "replayed event not fed to the OlmMachine again");
+        assert_eq!(body["to_device"]["events"], json!([event]), "the client still gets it");
     }
 
     fn olm_event(body: &str) -> Value {
@@ -2837,13 +2927,13 @@ mod fallback_sync_tests {
         let key = to_device_key(&event).unwrap();
 
         let body = json!({"next_batch": "c5", "to_device": {"events": [event]}});
-        let (_, result) = client.process_client_sync(body).await.unwrap();
+        let (_, result) = client.process_client_sync(None, body).await.unwrap();
         result.unwrap();
         assert_eq!(saved_full(&client).await, Some(("c5".to_owned(), vec![key])));
 
         // A batch with nothing new advances in memory only.
         let body = json!({"next_batch": "c6", "to_device": {"events": []}});
-        client.process_client_sync(body).await.unwrap().1.unwrap();
+        client.process_client_sync(None, body).await.unwrap().1.unwrap();
         assert_eq!(current(&client).as_deref(), Some("c6"));
         assert_eq!(saved_full(&client).await.map(|(t, _)| t).as_deref(), Some("c5"));
     }
@@ -2861,7 +2951,7 @@ mod fallback_sync_tests {
 
         let body = json!({"next_batch": "c7", "to_device": {"events": [event]}});
         // First poll spawns the task, then the caller goes away.
-        let _ = tokio::time::timeout(Duration::ZERO, client.process_client_sync(body)).await;
+        let _ = tokio::time::timeout(Duration::ZERO, client.process_client_sync(None, body)).await;
 
         let deadline = Instant::now() + Duration::from_secs(5);
         while saved_full(&client).await.is_none() {
@@ -2894,7 +2984,7 @@ mod fallback_sync_tests {
 
         client.fail_receive_sync_changes.store(false, Ordering::SeqCst);
         let mut retry = batch();
-        let outcome = client.process_sync_keyed(&mut retry.body).await.unwrap();
+        let outcome = client.process_sync_keyed(&mut retry.body, true).await.unwrap();
         assert_eq!(outcome.keys.len(), 1, "the retried event is not dropped as seen");
         assert!(outcome.received);
     }
@@ -2910,7 +3000,7 @@ mod fallback_sync_tests {
 
         client.fail_receive_sync_changes.store(true, Ordering::SeqCst);
         let body = json!({"next_batch": "c2", "to_device": {"events": [olm_event("r2")]}});
-        let (body, result) = client.process_client_sync(body).await.unwrap();
+        let (body, result) = client.process_client_sync(None, body).await.unwrap();
         result.unwrap();
         assert_eq!(body["next_batch"], "c2");
         assert_eq!(current(&client).as_deref(), Some("s1"));

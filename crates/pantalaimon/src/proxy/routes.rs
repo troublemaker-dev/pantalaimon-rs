@@ -451,7 +451,10 @@ pub async fn sync(
                     let t_process = std::time::Instant::now();
                     // Processed in its own task (see `process_client_sync`),
                     // which also records and saves the sync position.
-                    let body_json = match client.process_client_sync(body_json).await {
+                    let since = url::form_urlencoded::parse(parts.uri.query().unwrap_or("").as_bytes())
+                        .find(|(k, _)| k == "since")
+                        .map(|(_, v)| v.into_owned());
+                    let body_json = match client.process_client_sync(since, body_json).await {
                         Some((body, Ok(()))) => Some(body),
                         Some((_, Err(e))) => {
                             warn!("process_sync error: {e}");

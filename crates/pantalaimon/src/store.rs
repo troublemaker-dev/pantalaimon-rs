@@ -129,6 +129,22 @@ impl PanStore {
                 -- per device: the fallback sync continues from it. A since
                 -- token carries the device's to-device stream position, so
                 -- another device of the same user must not reuse it.
+                -- To-device events pantalaimon's fallback /sync took from
+                -- the device's stream, waiting for the Matrix client: added
+                -- to client sync responses until a client sync acknowledges
+                -- one (since = the next_batch it was delivered in).
+                CREATE TABLE IF NOT EXISTS clienttodevicequeue (
+                    seq          INTEGER PRIMARY KEY AUTOINCREMENT,
+                    server       TEXT NOT NULL,
+                    user_id      TEXT NOT NULL,
+                    device_id    TEXT NOT NULL,
+                    event_key    TEXT,
+                    event        TEXT NOT NULL,
+                    delivered_in TEXT
+                );
+                CREATE INDEX IF NOT EXISTS clienttodevicequeue_device
+                    ON clienttodevicequeue(server, user_id, device_id);
+
                 CREATE TABLE IF NOT EXISTS syncpositions (
                     server    TEXT NOT NULL,
                     user_id   TEXT NOT NULL,
@@ -535,7 +551,104 @@ impl PanStore {
         .context("spawn_blocking panicked")?
     }
 
-    /// Forget the sync position of one device.
+    /// Queue to-device events for one device's Matrix client, keeping at
+    /// most `cap` (oldest dropped). Skipped if `still_wanted` (called with
+    /// the database locked) returns `false`. Returns how many were dropped.
+    pub async fn queue_client_to_device(
+        &self,
+        server: &str,
+        user_id: &str,
+        device_id: &str,
+        events: Vec<(Option<String>, serde_json::Value)>,
+        cap: usize,
+        still_wanted: impl FnOnce() -> bool + Send + 'static,
+    ) -> Result<usize> {
+        let conn = self.conn.clone();
+        let ids = [server, user_id, device_id].map(str::to_owned);
+        spawn_blocking(move || -> Result<usize> {
+            let mut db = conn.lock().unwrap();
+            if !still_wanted() {
+                return Ok(0);
+            }
+            let tx = db.transaction()?;
+            for (key, event) in events {
+                tx.execute(
+                    "INSERT INTO clienttodevicequeue(server, user_id, device_id, event_key, event)
+                     VALUES(?1, ?2, ?3, ?4, ?5)",
+                    params![ids[0], ids[1], ids[2], key, serde_json::to_string(&event)?],
+                )?;
+            }
+            let dropped = tx.execute(
+                "DELETE FROM clienttodevicequeue
+                 WHERE server = ?1 AND user_id = ?2 AND device_id = ?3 AND seq NOT IN (
+                     SELECT seq FROM clienttodevicequeue
+                     WHERE server = ?1 AND user_id = ?2 AND device_id = ?3
+                     ORDER BY seq DESC LIMIT ?4)",
+                params![ids[0], ids[1], ids[2], cap as i64],
+            )?;
+            tx.commit()?;
+            Ok(dropped)
+        })
+        .await
+        .context("spawn_blocking panicked")?
+    }
+
+    /// A client sync with `since` acknowledges the queued events delivered
+    /// in the response whose `next_batch` was `since`: delete them. Then
+    /// return every event still queued, oldest first, marked as delivered
+    /// in `next_batch`.
+    pub async fn ack_and_take_client_to_device(
+        &self,
+        server: &str,
+        user_id: &str,
+        device_id: &str,
+        since: Option<&str>,
+        next_batch: &str,
+    ) -> Result<Vec<(Option<String>, serde_json::Value)>> {
+        let conn = self.conn.clone();
+        let ids = [server, user_id, device_id, next_batch].map(str::to_owned);
+        let since = since.map(str::to_owned);
+        spawn_blocking(move || -> Result<Vec<(Option<String>, serde_json::Value)>> {
+            let mut db = conn.lock().unwrap();
+            let tx = db.transaction()?;
+            if let Some(since) = since {
+                tx.execute(
+                    "DELETE FROM clienttodevicequeue
+                     WHERE server = ?1 AND user_id = ?2 AND device_id = ?3 AND delivered_in = ?4",
+                    params![ids[0], ids[1], ids[2], since],
+                )?;
+            }
+            tx.execute(
+                "UPDATE clienttodevicequeue SET delivered_in = ?4
+                 WHERE server = ?1 AND user_id = ?2 AND device_id = ?3",
+                params![ids[0], ids[1], ids[2], ids[3]],
+            )?;
+            let events = {
+                let mut stmt = tx.prepare(
+                    "SELECT event_key, event FROM clienttodevicequeue
+                     WHERE server = ?1 AND user_id = ?2 AND device_id = ?3 ORDER BY seq",
+                )?;
+                let rows = stmt.query_map(params![ids[0], ids[1], ids[2]], |r| {
+                    Ok((r.get::<_, Option<String>>(0)?, r.get::<_, String>(1)?))
+                })?;
+                let mut events = Vec::new();
+                for row in rows {
+                    let (key, event) = row?;
+                    if let Ok(event) = serde_json::from_str(&event) {
+                        events.push((key, event));
+                    }
+                }
+                events
+            };
+            tx.commit()?;
+            Ok(events)
+        })
+        .await
+        .context("spawn_blocking panicked")?
+    }
+
+    /// Forget the sync position of one device and its queued client
+    /// to-device events.
     pub async fn delete_sync_position(
         &self,
         server: &str,
@@ -548,6 +661,11 @@ impl PanStore {
             let db = conn.lock().unwrap();
             db.execute(
                 "DELETE FROM syncpositions
+                 WHERE server = ?1 AND user_id = ?2 AND device_id = ?3",
+                params![args[0], args[1], args[2]],
+            )?;
+            db.execute(
+                "DELETE FROM clienttodevicequeue
                  WHERE server = ?1 AND user_id = ?2 AND device_id = ?3",
                 params![args[0], args[1], args[2]],
             )?;
@@ -947,6 +1065,28 @@ mod tests {
         store.save_sync_token("local", "@alice:localhost", "s123_456").await.unwrap();
         let got = store.load_sync_token("local", "@alice:localhost").await.unwrap();
         assert_eq!(got, Some("s123_456".to_owned()));
+    }
+
+    #[tokio::test]
+    async fn test_client_to_device_queue_cap_ack_and_purge() {
+        let (store, _dir) = make_store().await;
+        let ev = |n: u32| (Some(format!("k{n}")), serde_json::json!({"n": n}));
+        let dropped = store
+            .queue_client_to_device("local", "@a:l", "D1", vec![ev(1), ev(2), ev(3)], 2, || true)
+            .await
+            .unwrap();
+        assert_eq!(dropped, 1, "oldest dropped beyond the cap");
+        let take = |since: Option<&'static str>, nb: &'static str| {
+            store.ack_and_take_client_to_device("local", "@a:l", "D1", since, nb)
+        };
+        let got = take(None, "n1").await.unwrap();
+        assert_eq!(got, vec![ev(2), ev(3)]);
+        assert_eq!(take(Some("other"), "n2").await.unwrap().len(), 2, "not acknowledged");
+        assert!(take(Some("n2"), "n3").await.unwrap().is_empty(), "acknowledged");
+
+        store.queue_client_to_device("local", "@a:l", "D1", vec![ev(4)], 2, || true).await.unwrap();
+        store.delete_sync_position("local", "@a:l", "D1").await.unwrap();
+        assert!(take(None, "n4").await.unwrap().is_empty(), "purged with the session");
     }
 
     #[tokio::test]
