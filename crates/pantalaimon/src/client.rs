@@ -214,6 +214,14 @@ pub struct PanClient {
     /// messages on the session it creates), and keys are recorded only for
     /// events the OlmMachine actually received.
     to_device_lock: AsyncMutex<()>,
+    /// `next_batch` → keys of the to-device events of the client sync
+    /// responses that ended there (the last `CLIENT_RESPONSE_KEYS_KEPT`).
+    /// A client sync with `since` = one of these proves the client got
+    /// those events, so the fallback's queued copies of them are dropped:
+    /// the fallback resumes from the client's last request `since` and
+    /// re-fetches (and queues) the window of a response the client read
+    /// but didn't follow up on, like a one-shot background sync.
+    client_response_keys: std::sync::Mutex<std::collections::VecDeque<(String, Vec<String>)>>,
     /// Consecutive client syncs whose to-device batch the OlmMachine
     /// rejected (see `CLIENT_RECEIVE_FAILURE_LIMIT`). Reset on success.
     client_receive_failures: std::sync::atomic::AtomicU32,
@@ -279,6 +287,10 @@ impl SeenToDevice {
 /// crypto-store errors (disk full, corrupt store), which are usually
 /// persistent; failing every sync would starve the client of room data.
 const CLIENT_RECEIVE_FAILURE_LIMIT: u32 = 3;
+
+/// How many recent client sync responses' to-device keys are remembered
+/// (see `PanClient::client_response_keys`).
+const CLIENT_RESPONSE_KEYS_KEPT: usize = 16;
 
 /// Most to-device events kept queued for the Matrix client (see
 /// `PanClient::deliver_queued_to_device`); the oldest are dropped beyond.
@@ -417,6 +429,7 @@ impl PanClient {
             seen_to_device: std::sync::Mutex::new(SeenToDevice::default()),
             to_device_lock: AsyncMutex::new(()),
             client_receive_failures: std::sync::atomic::AtomicU32::new(0),
+            client_response_keys: std::sync::Mutex::new(std::collections::VecDeque::new()),
             #[cfg(test)]
             fail_receive_sync_changes: AtomicBool::new(false),
             #[cfg(test)]
@@ -707,6 +720,7 @@ impl PanClient {
             let received = received || give_up;
             if let (true, Some(next_batch)) = (received, &next_batch) {
                 client.deliver_queued_to_device(since.as_deref(), next_batch, &mut body).await;
+                client.remember_client_response(next_batch, &body);
             }
 
             // The position doesn't move to this response's `next_batch`: the
@@ -767,6 +781,27 @@ impl PanClient {
         Ok(())
     }
 
+    /// Remember the to-device keys a client sync response carries, under
+    /// its `next_batch` (see `client_response_keys`).
+    fn remember_client_response(&self, next_batch: &str, body: &Value) {
+        let keys: Vec<String> = body
+            .pointer("/to_device/events")
+            .and_then(|v| v.as_array())
+            .map(|events| events.iter().filter_map(to_device_key).collect())
+            .unwrap_or_default();
+        let mut remembered = self.client_response_keys.lock().unwrap_or_else(|e| e.into_inner());
+        remembered.retain(|(nb, _)| nb != next_batch);
+        remembered.push_back((next_batch.to_owned(), keys));
+        while remembered.len() > CLIENT_RESPONSE_KEYS_KEPT {
+            remembered.pop_front();
+        }
+    }
+
+    /// Whether `stop_sync` was called.
+    pub fn is_sync_stopped(&self) -> bool {
+        *self.stop_tx.borrow()
+    }
+
     /// Add the to-device events the fallback sync took to a client sync
     /// response (`since` = the request's `since`, `next_batch` = the
     /// response's), before the homeserver's own.
@@ -780,9 +815,22 @@ impl PanClient {
     /// delivered again in this response is not added twice.
     async fn deliver_queued_to_device(&self, since: Option<&str>, next_batch: &str, body: &mut Value) {
         let _guard = self.to_device_lock.lock().await;
+        let acked_keys: Vec<String> = since
+            .and_then(|since| {
+                let remembered = self.client_response_keys.lock().unwrap_or_else(|e| e.into_inner());
+                remembered.iter().find(|(nb, _)| nb == since).map(|(_, keys)| keys.clone())
+            })
+            .unwrap_or_default();
         let queued = match self
             .store
-            .ack_and_take_client_to_device(&self.server_conf.name, &self.user_id, &self.device_id, since, next_batch)
+            .ack_and_take_client_to_device(
+                &self.server_conf.name,
+                &self.user_id,
+                &self.device_id,
+                since,
+                &acked_keys,
+                next_batch,
+            )
             .await
         {
             Ok(q) => q,
@@ -3097,7 +3145,7 @@ mod fallback_sync_tests {
     async fn queued(client: &PanClient) -> usize {
         client
             .store
-            .ack_and_take_client_to_device("test", "@alice:localhost", "DEVICE1", None, "peek")
+            .ack_and_take_client_to_device("test", "@alice:localhost", "DEVICE1", None, &[], "peek")
             .await
             .unwrap()
             .len()

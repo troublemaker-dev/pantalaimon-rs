@@ -415,6 +415,16 @@ impl ProxyDaemon {
     pub async fn purge_session(&self, user_id: &str, device_id: &str, remove_crypto_store: bool) {
         info!(%user_id, %device_id, remove_crypto_store, "Purging saved session");
 
+        // Stop the device's sync work first if it is still served (a login
+        // as a new device purges the old one before replacing its client):
+        // its writes check the stop flag under the store lock, so none can
+        // land after the deletes below.
+        if let Some(client) = self.pan_clients.get(user_id).map(|c| c.clone()) {
+            if client.device_id == device_id {
+                client.stop_sync();
+            }
+        }
+
         if let Err(e) = crate::tokens::delete(
             &self.store,
             &crate::tokens::OS_KEYRING,

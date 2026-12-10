@@ -2291,3 +2291,69 @@ async fn test_lost_client_response_events_reach_client_via_fallback_queue() {
     let body = body_json(router.oneshot(client_sync("c4")).await.unwrap()).await;
     assert_eq!(to_device_bodies(&body), ["lost"]);
 }
+
+/// A one-shot client sync (A -> B, read, no follow-up) leaves its window on
+/// the homeserver; the fallback, resuming from A, re-fetches and queues it.
+/// When the client later syncs from B, it has proven it got those events,
+/// so the queued copies are dropped instead of delivered a second time.
+#[tokio::test]
+async fn test_queued_copies_of_events_client_received_are_not_redelivered() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let mock = MockServer::start().await;
+    mount_crypto_noise(&mock).await;
+    let client_calls = Arc::new(AtomicUsize::new(0));
+    let calls = client_calls.clone();
+    Mock::given(method("GET"))
+        .and(path("/_matrix/client/v3/sync"))
+        .respond_with(move |req: &wiremock::Request| {
+            let is_fallback = req.url.query_pairs().any(|(k, _)| k == "filter");
+            let since = req.url.query_pairs().find(|(k, _)| k == "since").map(|(_, v)| v.into_owned());
+            let (events, next) = if is_fallback {
+                match since.as_deref() {
+                    Some("A") => (vec![olm_to_device("seen")], "f1".to_owned()),
+                    other => (vec![], format!("{}_n", other.unwrap_or("f"))),
+                }
+            } else if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                (vec![olm_to_device("seen")], "B".to_owned())
+            } else {
+                (vec![], "C".to_owned())
+            };
+            ResponseTemplate::new(200)
+                .set_body_json(json!({"next_batch": next, "to_device": {"events": events}}))
+                .set_delay(Duration::from_millis(20))
+        })
+        .mount(&mock)
+        .await;
+    let (daemon, router, _dir) = make_daemon(&mock).await;
+    let router = do_login(router, &mock).await;
+
+    // A -> B with the event; the client reads it, then goes quiet.
+    let body = body_json(router.clone().oneshot(client_sync("A")).await.unwrap()).await;
+    assert_eq!(to_device_bodies(&body), ["seen"]);
+
+    let client = daemon.pan_clients.get("@alice:localhost").unwrap().clone();
+    client.set_fallback_sync_idle(Duration::from_millis(10));
+    let syncs = wait_for_fallback_syncs(&mock, 2).await;
+    assert_eq!(syncs[0].as_deref(), Some("A"));
+
+    // Waking up from B: the event must not come again.
+    let body = body_json(router.oneshot(client_sync("B")).await.unwrap()).await;
+    assert!(to_device_bodies(&body).is_empty(), "already received: {:?}", to_device_bodies(&body));
+}
+
+/// purge_session stops the sync work of a client still serving that device
+/// (a login as a new device purges the old one before replacing its
+/// client), so the old client can't write sync state back after the purge.
+#[tokio::test]
+async fn test_purge_session_stops_served_client_of_that_device() {
+    let mock = MockServer::start().await;
+    mount_crypto_noise(&mock).await;
+    let (daemon, router, _dir) = make_daemon(&mock).await;
+    let _router = do_login(router, &mock).await;
+
+    let client = daemon.pan_clients.get("@alice:localhost").unwrap().clone();
+    daemon.purge_session("@alice:localhost", "OTHERDEVICE", false).await;
+    assert!(!client.is_sync_stopped(), "another device's purge leaves it alone");
+    daemon.purge_session("@alice:localhost", "DEVICE1", false).await;
+    assert!(client.is_sync_stopped());
+}

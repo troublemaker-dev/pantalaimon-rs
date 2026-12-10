@@ -598,20 +598,23 @@ impl PanStore {
     }
 
     /// A client sync with `since` acknowledges the queued events delivered
-    /// in the response whose `next_batch` was `since`: delete them. Then
-    /// return every event still queued, oldest first, marked as delivered
-    /// in `next_batch`.
+    /// in the response whose `next_batch` was `since`, and every queued
+    /// event with a key in `acked_keys` (to-device events that response
+    /// carried from the homeserver): delete them. Then return every event
+    /// still queued, oldest first, marked as delivered in `next_batch`.
     pub async fn ack_and_take_client_to_device(
         &self,
         server: &str,
         user_id: &str,
         device_id: &str,
         since: Option<&str>,
+        acked_keys: &[String],
         next_batch: &str,
     ) -> Result<Vec<(Option<String>, serde_json::Value)>> {
         let conn = self.conn.clone();
         let ids = [server, user_id, device_id, next_batch].map(str::to_owned);
         let since = since.map(str::to_owned);
+        let acked_keys = acked_keys.to_vec();
         spawn_blocking(move || -> Result<Vec<(Option<String>, serde_json::Value)>> {
             let mut db = conn.lock().unwrap();
             let tx = db.transaction()?;
@@ -620,6 +623,13 @@ impl PanStore {
                     "DELETE FROM clienttodevicequeue
                      WHERE server = ?1 AND user_id = ?2 AND device_id = ?3 AND delivered_in = ?4",
                     params![ids[0], ids[1], ids[2], since],
+                )?;
+            }
+            for key in &acked_keys {
+                tx.execute(
+                    "DELETE FROM clienttodevicequeue
+                     WHERE server = ?1 AND user_id = ?2 AND device_id = ?3 AND event_key = ?4",
+                    params![ids[0], ids[1], ids[2], key],
                 )?;
             }
             tx.execute(
@@ -1081,7 +1091,7 @@ mod tests {
             .unwrap();
         assert_eq!(dropped, 1, "oldest dropped beyond the cap");
         let take = |since: Option<&'static str>, nb: &'static str| {
-            store.ack_and_take_client_to_device("local", "@a:l", "D1", since, nb)
+            store.ack_and_take_client_to_device("local", "@a:l", "D1", since, &[], nb)
         };
         let got = take(None, "n1").await.unwrap();
         assert_eq!(got, vec![ev(2), ev(3)]);
