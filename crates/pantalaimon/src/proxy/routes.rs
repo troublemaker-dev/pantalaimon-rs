@@ -445,22 +445,30 @@ pub async fn sync(
         if let Some(tok) = token {
             if let Some(client) = daemon.resolve_client(&tok).await {
                 let t_parse = std::time::Instant::now();
-                if let Ok(mut body_json) = serde_json::from_slice::<serde_json::Value>(&resp_bytes)
+                if let Ok(body_json) = serde_json::from_slice::<serde_json::Value>(&resp_bytes)
                 {
                     debug!(elapsed_ms = t_parse.elapsed().as_millis(), "json parse");
                     let t_process = std::time::Instant::now();
-                    if let Err(e) = client.process_sync(&mut body_json).await {
-                        warn!("process_sync error: {e}");
-                    } else if let Ok(patched) = {
+                    // Processed in its own task (see `process_client_sync`),
+                    // which also records and saves the sync position.
+                    let body_json = match client.process_client_sync(body_json).await {
+                        Some((body, Ok(()))) => Some(body),
+                        Some((_, Err(e))) => {
+                            warn!("process_sync error: {e}");
+                            None
+                        }
+                        None => {
+                            warn!("process_sync task panicked");
+                            None
+                        }
+                    };
+                    if let Some(Ok(patched)) = body_json.map(|body_json| {
                         debug!(elapsed_ms = t_process.elapsed().as_millis(), "process_sync");
                         let t_ser = std::time::Instant::now();
                         let v = serde_json::to_vec(&body_json);
                         debug!(elapsed_ms = t_ser.elapsed().as_millis(), "json serialize");
                         v
-                    } {
-                        if let Some(next_batch) = body_json.get("next_batch").and_then(|v| v.as_str()) {
-                            client.record_sync_token(next_batch);
-                        }
+                    }) {
                         tokio::spawn(client.clone().run_post_sync_tasks());
                         let mut resp_builder = Response::builder().status(status.as_u16());
                         for (name, value) in &resp_headers {

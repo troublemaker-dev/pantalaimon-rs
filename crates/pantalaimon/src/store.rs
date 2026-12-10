@@ -125,17 +125,18 @@ impl PanStore {
                     token TEXT NOT NULL
                 );
 
-                -- Position of pantalaimon's own fallback /sync, per device:
-                -- a since token carries the device's to-device stream
-                -- position, so another device of the same user must not
-                -- reuse it.
-                CREATE TABLE IF NOT EXISTS fallbacksynctokens (
+                -- Last processed /sync position (client or fallback sync),
+                -- per device: the fallback sync continues from it. A since
+                -- token carries the device's to-device stream position, so
+                -- another device of the same user must not reuse it.
+                CREATE TABLE IF NOT EXISTS syncpositions (
                     server    TEXT NOT NULL,
                     user_id   TEXT NOT NULL,
                     device_id TEXT NOT NULL,
                     token     TEXT NOT NULL,
-                    -- JSON array: keys of the to-device events in the last
-                    -- fallback batch, which the homeserver may deliver again.
+                    -- JSON array: keys of the most recently processed
+                    -- to-device events, which the homeserver may deliver
+                    -- again (see SeenToDevice in client.rs).
                     seen      TEXT NOT NULL DEFAULT '[]',
                     PRIMARY KEY (server, user_id, device_id)
                 );
@@ -474,9 +475,9 @@ impl PanStore {
         .context("spawn_blocking panicked")?
     }
 
-    /// Save the fallback sync position of one device, with the keys of the
-    /// to-device events in its last batch.
-    pub async fn save_fallback_sync_token(
+    /// Save the sync position of one device, with the keys of the most
+    /// recently processed to-device events.
+    pub async fn save_sync_position(
         &self,
         server: &str,
         user_id: &str,
@@ -490,7 +491,7 @@ impl PanStore {
         spawn_blocking(move || -> Result<()> {
             let db = conn.lock().unwrap();
             db.execute(
-                "INSERT INTO fallbacksynctokens(server, user_id, device_id, token, seen)
+                "INSERT INTO syncpositions(server, user_id, device_id, token, seen)
                  VALUES(?1, ?2, ?3, ?4, ?5)
                  ON CONFLICT(server, user_id, device_id)
                  DO UPDATE SET token=excluded.token, seen=excluded.seen",
@@ -502,9 +503,8 @@ impl PanStore {
         .context("spawn_blocking panicked")?
     }
 
-    /// The saved fallback sync position of one device and the keys of its
-    /// last batch's to-device events, if any.
-    pub async fn load_fallback_sync_token(
+    /// The saved sync position of one device and its to-device keys, if any.
+    pub async fn load_sync_position(
         &self,
         server: &str,
         user_id: &str,
@@ -516,7 +516,7 @@ impl PanStore {
             let db = conn.lock().unwrap();
             let row: Option<(String, String)> = db
                 .query_row(
-                    "SELECT token, seen FROM fallbacksynctokens
+                    "SELECT token, seen FROM syncpositions
                      WHERE server = ?1 AND user_id = ?2 AND device_id = ?3",
                     params![args[0], args[1], args[2]],
                     |r| Ok((r.get(0)?, r.get(1)?)),
@@ -528,8 +528,8 @@ impl PanStore {
         .context("spawn_blocking panicked")?
     }
 
-    /// Forget the fallback sync position of one device.
-    pub async fn delete_fallback_sync_token(
+    /// Forget the sync position of one device.
+    pub async fn delete_sync_position(
         &self,
         server: &str,
         user_id: &str,
@@ -540,7 +540,7 @@ impl PanStore {
         spawn_blocking(move || -> Result<()> {
             let db = conn.lock().unwrap();
             db.execute(
-                "DELETE FROM fallbacksynctokens
+                "DELETE FROM syncpositions
                  WHERE server = ?1 AND user_id = ?2 AND device_id = ?3",
                 params![args[0], args[1], args[2]],
             )?;
@@ -943,15 +943,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_fallback_sync_token_is_per_device() {
+    async fn test_sync_position_is_per_device() {
         let (store, _dir) = make_store().await;
         let seen = vec!["k1".to_owned()];
-        store.save_fallback_sync_token("local", "@alice:localhost", "DEV1", "s1", &[]).await.unwrap();
-        store.save_fallback_sync_token("local", "@alice:localhost", "DEV1", "s2", &seen).await.unwrap();
-        let load = |d: &'static str| store.load_fallback_sync_token("local", "@alice:localhost", d);
+        store.save_sync_position("local", "@alice:localhost", "DEV1", "s1", &[]).await.unwrap();
+        store.save_sync_position("local", "@alice:localhost", "DEV1", "s2", &seen).await.unwrap();
+        let load = |d: &'static str| store.load_sync_position("local", "@alice:localhost", d);
         assert_eq!(load("DEV1").await.unwrap(), Some(("s2".to_owned(), seen)));
         assert_eq!(load("DEV2").await.unwrap(), None, "another device never sees it");
-        store.delete_fallback_sync_token("local", "@alice:localhost", "DEV1").await.unwrap();
+        store.delete_sync_position("local", "@alice:localhost", "DEV1").await.unwrap();
         assert_eq!(load("DEV1").await.unwrap(), None);
     }
 
