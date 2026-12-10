@@ -409,6 +409,13 @@ pub async fn sync(
         return daemon.forward_request(req).await;
     }
 
+    // While this sync is in flight, pantalaimon's own fallback sync stays
+    // off (see `PanClient::fallback_sync_loop`).
+    let _sync_guard = token
+        .as_deref()
+        .and_then(|t| daemon.registered_client(t))
+        .map(|c| c.client_sync_guard());
+
     // Forward the sync request to the homeserver.
     let (parts, body) = req.into_parts();
     let body_bytes: Bytes =
@@ -451,6 +458,9 @@ pub async fn sync(
                         debug!(elapsed_ms = t_ser.elapsed().as_millis(), "json serialize");
                         v
                     } {
+                        if let Some(next_batch) = body_json.get("next_batch").and_then(|v| v.as_str()) {
+                            client.record_sync_token(next_batch);
+                        }
                         tokio::spawn(client.clone().run_post_sync_tasks());
                         let mut resp_builder = Response::builder().status(status.as_u16());
                         for (name, value) in &resp_headers {

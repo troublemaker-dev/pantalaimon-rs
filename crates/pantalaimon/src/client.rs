@@ -1,6 +1,14 @@
 #![allow(dead_code)]
 
-use std::{collections::{BTreeMap, HashMap}, path::{Path, PathBuf}, sync::Arc};
+use std::{
+    collections::{BTreeMap, HashMap},
+    path::{Path, PathBuf},
+    sync::{
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+        Arc,
+    },
+    time::{Duration, Instant},
+};
 
 use anyhow::{Context, Result};
 use dashmap::DashMap;
@@ -46,7 +54,7 @@ use ruma::{
 };
 use serde::Deserialize;
 use serde_json::{json, value::to_raw_value, Value};
-use tokio::sync::{mpsc, oneshot, Mutex as AsyncMutex};
+use tokio::sync::{mpsc, oneshot, watch, Mutex as AsyncMutex, Notify};
 use tracing::{debug, info, warn};
 
 use crate::{
@@ -58,6 +66,22 @@ use crate::{
 /// How long to hold an outgoing send open while waiting for a manual
 /// send-anyways/cancel-sending decision on a room with unverified devices.
 const UNVERIFIED_SEND_TIMEOUT_SECS: u64 = 120;
+
+/// How long no Matrix client may sync through pantalaimon before
+/// pantalaimon syncs on its own behalf (see [`PanClient::fallback_sync_loop`]).
+const FALLBACK_SYNC_IDLE: Duration = Duration::from_secs(30);
+/// Long-poll timeout of a fallback `/sync`, in milliseconds.
+const FALLBACK_SYNC_POLL_MS: u64 = 30_000;
+/// Upper bound on one fallback `/sync` round trip. The shared HTTP client
+/// has no timeout of its own (it carries clients' long-poll syncs).
+const FALLBACK_SYNC_TIMEOUT: Duration = Duration::from_secs(90);
+/// Retry delay after a failed fallback sync; doubles up to the maximum.
+const FALLBACK_SYNC_MIN_BACKOFF: Duration = Duration::from_secs(5);
+const FALLBACK_SYNC_MAX_BACKOFF: Duration = Duration::from_secs(300);
+/// Filter for fallback syncs: only what the OlmMachine needs (to-device
+/// events, device list changes, one-time key counts). No room data, so the
+/// sync stays cheap even without a `since` token.
+const FALLBACK_SYNC_FILTER: &str = r#"{"room":{"rooms":[]},"presence":{"not_types":["*"]},"account_data":{"not_types":["*"]}}"#;
 
 /// Outcome of `prepare_and_encrypt`.
 pub enum SendOutcome {
@@ -161,6 +185,39 @@ pub struct PanClient {
     /// client retry, or a caller that also awaits it directly) can otherwise
     /// run two invocations concurrently on the same OlmMachine at once.
     sync_tasks_lock: AsyncMutex<()>,
+
+    // Fallback sync (see `fallback_sync_loop`)
+    /// Latest `next_batch` from any processed sync, client or fallback.
+    /// The fallback sync continues from here.
+    sync_token: std::sync::Mutex<Option<String>>,
+    /// Client `/sync` requests currently in flight through the proxy.
+    client_syncs_in_flight: AtomicUsize,
+    /// When the last client `/sync` finished (or the client was created).
+    last_client_sync: std::sync::Mutex<Instant>,
+    /// Idle time before the fallback sync starts, in milliseconds.
+    fallback_idle_ms: AtomicU64,
+    /// Set to run a fallback sync now, without waiting for the idle time.
+    fallback_kicked: AtomicBool,
+    /// Wakes the fallback loop (kick).
+    fallback_wake: Notify,
+    /// Signalled when a client `/sync` starts, to abort a fallback sync in
+    /// flight: the client's sync delivers the same to-device events.
+    client_sync_started: Notify,
+    /// Set to `true` to stop the fallback loop for good.
+    stop_tx: watch::Sender<bool>,
+}
+
+/// Marks a client `/sync` as in flight through the proxy for as long as it
+/// lives. While any is in flight, the fallback sync does not run.
+pub struct ClientSyncGuard {
+    client: Arc<PanClient>,
+}
+
+impl Drop for ClientSyncGuard {
+    fn drop(&mut self) {
+        *self.client.last_client_sync.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
+        self.client.client_syncs_in_flight.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 impl PanClient {
@@ -230,6 +287,14 @@ impl PanClient {
             pending_sends: DashMap::new(),
             missing_room_keys: std::sync::Mutex::new(Vec::new()),
             sync_tasks_lock: AsyncMutex::new(()),
+            sync_token: std::sync::Mutex::new(None),
+            client_syncs_in_flight: AtomicUsize::new(0),
+            last_client_sync: std::sync::Mutex::new(Instant::now()),
+            fallback_idle_ms: AtomicU64::new(FALLBACK_SYNC_IDLE.as_millis() as u64),
+            fallback_kicked: AtomicBool::new(false),
+            fallback_wake: Notify::new(),
+            client_sync_started: Notify::new(),
+            stop_tx: watch::Sender::new(false),
         })
     }
 
@@ -264,10 +329,200 @@ impl PanClient {
         encrypted
     }
 
-    /// No background loop needed — sync is intercepted by the proxy.
-    /// UI commands arrive via the shared `message_router` task in main.
+    /// Start the fallback sync loop. UI commands arrive via the shared
+    /// `message_router` task in main. Pair with [`stop_sync`](Self::stop_sync)
+    /// when the client is replaced or removed.
     pub async fn start_sync(self: Arc<Self>) {
+        match self.store.load_sync_token(&self.server_conf.name, &self.user_id).await {
+            Ok(Some(token)) => {
+                let mut current = self.sync_token.lock().unwrap_or_else(|e| e.into_inner());
+                if current.is_none() {
+                    *current = Some(token);
+                }
+            }
+            Ok(None) => {}
+            Err(e) => warn!(user_id = %self.user_id, "cannot load sync token: {e}"),
+        }
+        let stop = self.stop_tx.subscribe();
+        tokio::spawn(self.clone().fallback_sync_loop(stop));
         debug!(user_id = %self.user_id, "PanClient ready");
+    }
+
+    /// Stop the fallback sync loop. Idempotent; also works before
+    /// `start_sync`, in which case the loop exits as soon as it starts.
+    pub fn stop_sync(&self) {
+        self.stop_tx.send_replace(true);
+    }
+
+    /// Mark a client `/sync` as in flight until the guard is dropped, and
+    /// abort any fallback sync in flight.
+    pub fn client_sync_guard(self: &Arc<Self>) -> ClientSyncGuard {
+        self.client_syncs_in_flight.fetch_add(1, Ordering::SeqCst);
+        self.client_sync_started.notify_waiters();
+        ClientSyncGuard { client: self.clone() }
+    }
+
+    /// Record the `next_batch` of a processed client sync, so a later
+    /// fallback sync continues from there.
+    pub fn record_sync_token(&self, token: &str) {
+        *self.sync_token.lock().unwrap_or_else(|e| e.into_inner()) = Some(token.to_owned());
+    }
+
+    /// Override the idle time before the fallback sync starts (tests).
+    pub fn set_fallback_sync_idle(&self, idle: Duration) {
+        self.fallback_idle_ms.store(idle.as_millis() as u64, Ordering::SeqCst);
+        self.fallback_wake.notify_one();
+    }
+
+    /// Run a fallback sync now if no client sync is in flight, instead of
+    /// waiting for the idle time. Used when pantalaimon itself starts a flow
+    /// that needs the remote's answer (an outgoing verification request).
+    fn kick_fallback_sync(&self) {
+        self.fallback_kicked.store(true, Ordering::SeqCst);
+        self.fallback_wake.notify_one();
+    }
+
+    /// `None` if a fallback sync is due now, else how long to wait before
+    /// checking again.
+    fn fallback_sync_wait(&self) -> Option<Duration> {
+        let idle = Duration::from_millis(self.fallback_idle_ms.load(Ordering::SeqCst));
+        if self.client_syncs_in_flight.load(Ordering::SeqCst) > 0 {
+            return Some(idle);
+        }
+        if self.fallback_kicked.load(Ordering::SeqCst) {
+            return None;
+        }
+        let since = self.last_client_sync.lock().unwrap_or_else(|e| e.into_inner()).elapsed();
+        idle.checked_sub(since).filter(|d| !d.is_zero())
+    }
+
+    /// Sync on pantalaimon's own behalf while no Matrix client syncs
+    /// through it.
+    ///
+    /// pantalaimon's OlmMachine only learns about to-device events (Olm
+    /// messages, room keys, verification requests and answers) and device
+    /// list changes from `/sync` responses. Without this loop, a session
+    /// with no client syncing through the proxy (logged in with curl, or the
+    /// client is closed) never sees a verification answer, so
+    /// `panctl start-verification` waits forever.
+    ///
+    /// Runs only after [`FALLBACK_SYNC_IDLE`] without a client sync, or at
+    /// once after [`kick_fallback_sync`](Self::kick_fallback_sync). A client
+    /// sync that starts aborts the fallback sync in flight. The fallback
+    /// sync uses a filter without room data and its own position
+    /// (`sync_token`, persisted in `pansynctokens`); its `next_batch` is
+    /// never given to a client.
+    async fn fallback_sync_loop(self: Arc<Self>, mut stop: watch::Receiver<bool>) {
+        let mut backoff = FALLBACK_SYNC_MIN_BACKOFF;
+        let mut announced = false;
+        loop {
+            if *stop.borrow_and_update() {
+                break;
+            }
+
+            // Register for a client-sync start before checking whether one
+            // is in flight, so one that starts in between still aborts us.
+            let client_started = self.client_sync_started.notified();
+            tokio::pin!(client_started);
+            client_started.as_mut().enable();
+
+            if let Some(wait) = self.fallback_sync_wait() {
+                if announced {
+                    debug!(user_id = %self.user_id, "client syncing again; fallback sync paused");
+                    announced = false;
+                }
+                tokio::select! {
+                    _ = tokio::time::sleep(wait) => {}
+                    _ = self.fallback_wake.notified() => {}
+                    _ = stop.changed() => break,
+                }
+                continue;
+            }
+            if !announced {
+                info!(user_id = %self.user_id, "no client syncing through pantalaimon; syncing on its own behalf");
+                announced = true;
+            }
+            self.fallback_kicked.store(false, Ordering::SeqCst);
+
+            // Only the fetch can be aborted. Once a response is in, it is
+            // processed to the end: cancelling OlmMachine work halfway is
+            // not known to be safe.
+            let fetched = tokio::select! {
+                r = tokio::time::timeout(FALLBACK_SYNC_TIMEOUT, self.fetch_fallback_sync()) => {
+                    r.unwrap_or_else(|_| Err(anyhow::anyhow!("timed out")))
+                }
+                _ = &mut client_started => {
+                    debug!(user_id = %self.user_id, "client sync started; fallback sync aborted");
+                    continue;
+                }
+                _ = stop.changed() => break,
+            };
+            let result = match fetched {
+                Ok((body, next_batch)) => self.process_fallback_sync(body, next_batch).await,
+                Err(e) => Err(e),
+            };
+
+            match result {
+                Ok(()) => backoff = FALLBACK_SYNC_MIN_BACKOFF,
+                Err(e) => {
+                    warn!(user_id = %self.user_id, retry_in = ?backoff, "fallback sync failed: {e}");
+                    tokio::select! {
+                        _ = tokio::time::sleep(backoff) => {}
+                        _ = stop.changed() => break,
+                    }
+                    backoff = (backoff * 2).min(FALLBACK_SYNC_MAX_BACKOFF);
+                }
+            }
+        }
+        debug!(user_id = %self.user_id, "fallback sync loop stopped");
+    }
+
+    /// Fetch one fallback `/sync`; returns the body and its `next_batch`.
+    async fn fetch_fallback_sync(&self) -> Result<(Value, String)> {
+        let base = self.server_conf.homeserver.as_str().trim_end_matches('/');
+        let since = self.sync_token.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let mut query = vec![
+            ("filter", FALLBACK_SYNC_FILTER.to_owned()),
+            ("timeout", FALLBACK_SYNC_POLL_MS.to_string()),
+        ];
+        if let Some(since) = &since {
+            query.push(("since", since.clone()));
+        }
+        let url = url::Url::parse_with_params(&format!("{base}/_matrix/client/v3/sync"), &query)
+            .context("invalid sync URL")?;
+        let resp = self
+            .http_client
+            .get(url)
+            .bearer_auth(self.access_token())
+            .send()
+            .await
+            .context("request failed")?;
+        let status = resp.status();
+        if !status.is_success() {
+            let body = resp.text().await.unwrap_or_default();
+            anyhow::bail!("homeserver returned {status}: {body}");
+        }
+        let bytes = resp.bytes().await.context("reading sync response")?;
+        let body: Value = serde_json::from_slice(&bytes).context("invalid sync response")?;
+        let next_batch = body
+            .get("next_batch")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .context("sync response has no next_batch")?;
+        Ok((body, next_batch))
+    }
+
+    /// Feed a fallback sync to the OlmMachine, run the post-sync tasks, then
+    /// save the new position.
+    async fn process_fallback_sync(self: &Arc<Self>, mut body: Value, next_batch: String) -> Result<()> {
+        self.process_sync(&mut body).await?;
+        self.clone().run_post_sync_tasks().await;
+
+        self.record_sync_token(&next_batch);
+        if let Err(e) = self.store.save_sync_token(&self.server_conf.name, &self.user_id, &next_batch).await {
+            warn!(user_id = %self.user_id, "cannot save sync token: {e}");
+        }
+        Ok(())
     }
 
     // -----------------------------------------------------------------------
@@ -1243,6 +1498,9 @@ impl PanClient {
 
         // Record the flow_id so check_pending_requests calls start_sas when ready.
         self.pending_requests.insert(flow_id, user_id.to_owned());
+        // The remote's answer only arrives in a sync; if no client is
+        // syncing through pantalaimon, fetch it ourselves.
+        self.kick_fallback_sync();
 
         Ok(())
     }

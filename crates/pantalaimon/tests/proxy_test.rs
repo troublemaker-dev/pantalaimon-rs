@@ -1927,3 +1927,130 @@ async fn test_logout_all_from_second_device_purges_served_device() {
     assert_eq!(saved_token(&daemon, "DEVICE1").await, None);
     assert!(daemon.pan_clients.get("@alice:localhost").is_none());
 }
+
+// ─── Fallback sync (no client syncing through pantalaimon) ───────────────────
+
+/// Mount a `/sync` stub that answers every request after `delay` with
+/// `next_batch` = the request's `since` plus `"+"` (or `"fb"` without one).
+async fn mount_sync_echo(mock: &MockServer, delay: Duration) {
+    Mock::given(method("GET"))
+        .and(path("/_matrix/client/v3/sync"))
+        .respond_with(move |req: &wiremock::Request| {
+            let since = req
+                .url
+                .query_pairs()
+                .find(|(k, _)| k == "since")
+                .map(|(_, v)| v.into_owned());
+            let next = since.map(|s| format!("{s}+")).unwrap_or_else(|| "fb".to_owned());
+            ResponseTemplate::new(200)
+                .set_body_json(json!({"next_batch": next, "to_device": {"events": []}}))
+                .set_delay(delay)
+        })
+        .mount(mock)
+        .await;
+}
+
+/// `since` values of the fallback syncs (the ones carrying a `filter`)
+/// the homeserver has received so far.
+async fn fallback_syncs(mock: &MockServer) -> Vec<Option<String>> {
+    mock.received_requests()
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|r| r.url.path() == "/_matrix/client/v3/sync")
+        .filter(|r| r.url.query_pairs().any(|(k, _)| k == "filter"))
+        .map(|r| r.url.query_pairs().find(|(k, _)| k == "since").map(|(_, v)| v.into_owned()))
+        .collect()
+}
+
+async fn wait_for_fallback_syncs(mock: &MockServer, n: usize) -> Vec<Option<String>> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let syncs = fallback_syncs(mock).await;
+        if syncs.len() >= n {
+            return syncs;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "expected {n} fallback syncs, saw {syncs:?}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+fn client_sync(since: &str) -> Request<Body> {
+    Request::builder()
+        .uri(format!("/_matrix/client/v3/sync?since={since}&timeout=0"))
+        .header("Authorization", "Bearer syt_test_token")
+        .body(Body::empty())
+        .unwrap()
+}
+
+/// With no client syncing, pantalaimon syncs on its own (issue #3), chains
+/// `since` from one fallback sync to the next and persists the position.
+#[tokio::test]
+async fn test_fallback_sync_runs_when_no_client_syncs() {
+    let mock = MockServer::start().await;
+    mount_crypto_noise(&mock).await;
+    mount_sync_echo(&mock, Duration::from_millis(50)).await;
+    let (daemon, router, _dir) = make_daemon(&mock).await;
+    let _router = do_login(router, &mock).await;
+
+    let client = daemon.pan_clients.get("@alice:localhost").unwrap().clone();
+    client.set_fallback_sync_idle(Duration::from_millis(50));
+
+    let syncs = wait_for_fallback_syncs(&mock, 3).await;
+    assert_eq!(syncs[0], None, "first fallback sync has no position yet");
+    assert_eq!(syncs[1].as_deref(), Some("fb"));
+    assert_eq!(syncs[2].as_deref(), Some("fb+"));
+
+    let saved = daemon.store.load_sync_token("test", "@alice:localhost").await.unwrap();
+    assert!(saved.is_some_and(|t| t.starts_with("fb")), "position is persisted");
+}
+
+/// The fallback sync continues from the last client sync's `next_batch`,
+/// and never runs while a client sync is in flight.
+#[tokio::test]
+async fn test_fallback_sync_follows_client_and_pauses_for_it() {
+    let mock = MockServer::start().await;
+    mount_crypto_noise(&mock).await;
+    mount_sync_echo(&mock, Duration::from_millis(400)).await;
+    let (daemon, router, _dir) = make_daemon(&mock).await;
+    let router = do_login(router, &mock).await;
+
+    // Start a client sync (400ms upstream), then shorten the idle time
+    // while it is in flight: no fallback sync may start meanwhile. (Set
+    // before the client sync, the idle time could run out first.)
+    let in_flight = tokio::spawn(router.oneshot(client_sync("c1")));
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let client = daemon.pan_clients.get("@alice:localhost").unwrap().clone();
+    client.set_fallback_sync_idle(Duration::from_millis(50));
+
+    let resp = in_flight.await.unwrap().unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(body_json(resp).await["next_batch"], "c1+");
+    assert!(
+        fallback_syncs(&mock).await.is_empty(),
+        "no fallback sync while a client sync is in flight"
+    );
+
+    let syncs = wait_for_fallback_syncs(&mock, 1).await;
+    assert_eq!(syncs[0].as_deref(), Some("c1+"), "fallback continues from the client's position");
+}
+
+/// Removing the client (logout, replacement) stops its fallback sync loop.
+#[tokio::test]
+async fn test_fallback_sync_stops_when_client_removed() {
+    let mock = MockServer::start().await;
+    mount_crypto_noise(&mock).await;
+    mount_sync_echo(&mock, Duration::from_millis(20)).await;
+    let (daemon, router, _dir) = make_daemon(&mock).await;
+    let _router = do_login(router, &mock).await;
+
+    let client = daemon.pan_clients.get("@alice:localhost").unwrap().clone();
+    client.set_fallback_sync_idle(Duration::from_millis(10));
+    wait_for_fallback_syncs(&mock, 1).await;
+
+    daemon.remove_client("@alice:localhost");
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let after_stop = fallback_syncs(&mock).await.len();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(fallback_syncs(&mock).await.len(), after_stop, "no fallback syncs after removal");
+}

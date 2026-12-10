@@ -246,7 +246,11 @@ impl ProxyDaemon {
         let user_id = client.user_id.clone();
         self.bind_token(&user_id, &client.access_token());
         self.refused.retain(|_, (_, u, _)| *u != user_id);
-        self.pan_clients.insert(user_id, client);
+        if let Some(old) = self.pan_clients.insert(user_id, client.clone()) {
+            if !Arc::ptr_eq(&old, &client) {
+                old.stop_sync();
+            }
+        }
     }
 
     /// Switch `client` to `token` after a fresh login for the same device:
@@ -399,7 +403,9 @@ impl ProxyDaemon {
         self.token_to_user.retain(|_, u| u != user_id);
         self.token_history.remove(user_id);
         self.refused.retain(|_, (_, u, _)| u != user_id);
-        self.pan_clients.remove(user_id).map(|(_, client)| client)
+        let client = self.pan_clients.remove(user_id).map(|(_, client)| client)?;
+        client.stop_sync();
+        Some(client)
     }
 
     /// Forget a saved session on disk: its access token (DB row and keyring
@@ -554,7 +560,8 @@ impl ProxyDaemon {
         }
     }
 
-    fn registered_client(&self, token: &str) -> Option<Arc<PanClient>> {
+    /// The client registered for `token`, without any homeserver lookup.
+    pub fn registered_client(&self, token: &str) -> Option<Arc<PanClient>> {
         let user_id = self.token_to_user.get(token)?;
         self.pan_clients.get(user_id.as_str()).map(|r| r.clone())
     }
