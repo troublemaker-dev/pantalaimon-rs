@@ -216,7 +216,7 @@ pub struct PanClient {
     to_device_lock: AsyncMutex<()>,
     /// Test hook: make `receive_sync_changes` fail.
     #[cfg(test)]
-    fail_receive_sync_changes: AtomicBool,
+    pub(crate) fail_receive_sync_changes: AtomicBool,
     /// Test hook: make `queue_for_client` fail.
     #[cfg(test)]
     fail_queue_for_client: AtomicBool,
@@ -656,7 +656,8 @@ impl PanClient {
         Ok(())
     }
 
-    /// Process a client `/sync` response and save its position.
+    /// Process a client `/sync` response and save its position. `Err` if
+    /// the response must not reach the client (see below).
     ///
     /// Runs in its own task: if the client disconnects, axum drops the
     /// handler future, and processing cut off halfway could leave events
@@ -672,7 +673,8 @@ impl PanClient {
         tokio::spawn(async move {
             let next_batch = body.get("next_batch").and_then(|v| v.as_str()).map(str::to_owned);
             let result = client.process_sync_keyed(&mut body, false).await;
-            if let (Ok(_), Some(next_batch)) = (&result, &next_batch) {
+            let received = result.as_ref().is_ok_and(|o| o.received);
+            if let (true, Some(next_batch)) = (received, &next_batch) {
                 client.deliver_queued_to_device(since.as_deref(), next_batch, &mut body).await;
             }
 
@@ -686,7 +688,20 @@ impl PanClient {
                     client.persist_sync_position().await;
                 }
             }
-            (body, result.map(|_| ()))
+            // If the OlmMachine didn't take the to-device events, the client
+            // must not get this response: its next request would send this
+            // `next_batch` as `since`, and the homeserver would delete the
+            // events. Failing the request makes it retry the same `since`,
+            // and the homeserver delivers the batch again (its keys weren't
+            // recorded, so it is fed again).
+            let result = result.and_then(|outcome| {
+                if outcome.received {
+                    Ok(())
+                } else {
+                    Err(anyhow::anyhow!("OlmMachine did not take the to-device events"))
+                }
+            });
+            (body, result)
         })
         .await
         .ok()
@@ -3104,7 +3119,8 @@ mod fallback_sync_tests {
     }
 
     /// A client sync whose to-device events the OlmMachine failed to take
-    /// still returns the body, but doesn't record its position.
+    /// is an error (the route doesn't hand the response to the client), and
+    /// records no position.
     #[tokio::test]
     async fn failed_receive_on_client_sync_does_not_record_position() {
         let mock = MockServer::start().await;
@@ -3114,9 +3130,8 @@ mod fallback_sync_tests {
 
         client.fail_receive_sync_changes.store(true, Ordering::SeqCst);
         let body = json!({"next_batch": "c2", "to_device": {"events": [olm_event("r2")]}});
-        let (body, result) = client.process_client_sync(None, body).await.unwrap();
-        result.unwrap();
-        assert_eq!(body["next_batch"], "c2");
+        let (_, result) = client.process_client_sync(None, body).await.unwrap();
+        assert!(result.is_err());
         assert_eq!(current(&client).as_deref(), Some("s1"));
         assert_eq!(saved(&client).await, None);
     }

@@ -467,15 +467,26 @@ pub async fn sync(
                     let t_process = std::time::Instant::now();
                     // Processed in its own task (see `process_client_sync`),
                     // which also records and saves the sync position.
+                    // A failure must not hand the response to the client:
+                    // with its `next_batch`, the client's next request would
+                    // make the homeserver delete to-device events the
+                    // OlmMachine never got. Fail the request instead; the
+                    // client retries with the same `since`.
                     let body_json = match client.process_client_sync(since.clone(), body_json).await {
                         Some((body, Ok(()))) => Some(body),
                         Some((_, Err(e))) => {
-                            warn!("process_sync error: {e}");
-                            None
+                            warn!("process_sync error: {e:#}; failing this sync so the client retries it");
+                            return Ok(matrix_error(
+                                StatusCode::SERVICE_UNAVAILABLE,
+                                "pantalaimon could not process this sync's encryption data; retry",
+                            ));
                         }
                         None => {
-                            warn!("process_sync task panicked");
-                            None
+                            warn!("process_sync task panicked; failing this sync so the client retries it");
+                            return Ok(matrix_error(
+                                StatusCode::SERVICE_UNAVAILABLE,
+                                "pantalaimon could not process this sync's encryption data; retry",
+                            ));
                         }
                     };
                     if let Some(Ok(patched)) = body_json.map(|body_json| {
@@ -1054,6 +1065,81 @@ fn build_response(
 mod tests {
     use super::*;
     use axum::body::Body;
+
+    /// A client sync whose to-device events the OlmMachine failed to take
+    /// is failed with 503: the client must not get its `next_batch`, or its
+    /// next request would make the homeserver delete those events.
+    #[tokio::test]
+    async fn test_sync_fails_when_olm_machine_rejects_to_device() {
+        use std::sync::atomic::Ordering;
+        use tower::ServiceExt;
+        use wiremock::{matchers::{method, path}, Mock, MockServer, ResponseTemplate};
+
+        let mock = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/_matrix/client/v3/login"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "user_id": "@alice:localhost", "device_id": "DEVICE1", "access_token": "tok"
+            })))
+            .mount(&mock)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/_matrix/client/v3/sync"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "next_batch": "c2",
+                "to_device": {"events": [{"sender": "@bob:localhost", "type": "m.room.encrypted",
+                    "content": {"algorithm": "m.olm.v1.curve25519-aes-sha2", "sender_key": "k",
+                                "ciphertext": {"c": {"type": 1, "body": "b"}}}}]}
+            })))
+            .mount(&mock)
+            .await;
+        Mock::given(wiremock::matchers::any())
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
+            .mount(&mock)
+            .await;
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = std::sync::Arc::new(crate::store::PanStore::new(dir.path()).await.unwrap());
+        let conf = crate::config::ServerConfig {
+            name: "test".to_owned(),
+            homeserver: url::Url::parse(&mock.uri()).unwrap(),
+            listen_address: std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            listen_port: 8009,
+            proxy: None,
+            ssl: false,
+            ignore_verification: false,
+            tofu: false,
+            use_keyring: false,
+            search_requests: false,
+            index_encrypted_only: false,
+            indexing_batch_size: 100,
+            history_fetch_delay: 3.0,
+            drop_old_keys: false,
+        };
+        let daemon = ProxyDaemon::new(conf, store, dir.path().to_path_buf(), None).await.unwrap();
+        let router = crate::proxy::build_router(daemon.clone());
+        let login = axum::http::Request::builder()
+            .method("POST")
+            .uri("/_matrix/client/v3/login")
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"type":"m.login.password","password":"pw"}"#))
+            .unwrap();
+        assert_eq!(router.clone().oneshot(login).await.unwrap().status(), 200);
+
+        let client = daemon.pan_clients.get("@alice:localhost").unwrap().clone();
+        client.fail_receive_sync_changes.store(true, Ordering::SeqCst);
+        let sync = axum::http::Request::builder()
+            .uri("/_matrix/client/v3/sync?since=c1&timeout=0")
+            .header("Authorization", "Bearer tok")
+            .body(Body::empty())
+            .unwrap();
+        let resp = router.oneshot(sync).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["errcode"], "M_UNKNOWN");
+        assert!(body.get("next_batch").is_none(), "the client must not get next_batch");
+    }
 
     fn req_with_bearer(token: &str) -> Request {
         axum::http::Request::builder()
