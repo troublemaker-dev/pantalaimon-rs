@@ -207,6 +207,14 @@ pub struct PanClient {
     stop_tx: watch::Sender<bool>,
 }
 
+/// One fetched fallback `/sync` response.
+struct FallbackSync {
+    body: Value,
+    /// The `since` the request used (`None` for the first one).
+    since: Option<String>,
+    next_batch: String,
+}
+
 /// Marks a client `/sync` as in flight through the proxy for as long as it
 /// lives. While any is in flight, the fallback sync does not run.
 pub struct ClientSyncGuard {
@@ -336,7 +344,11 @@ impl PanClient {
     /// `message_router` task in main. Pair with [`stop_sync`](Self::stop_sync)
     /// when the client is replaced or removed.
     pub async fn start_sync(self: Arc<Self>) {
-        match self.store.load_sync_token(&self.server_conf.name, &self.user_id).await {
+        match self
+            .store
+            .load_fallback_sync_token(&self.server_conf.name, &self.user_id, &self.device_id)
+            .await
+        {
             Ok(Some(token)) => {
                 let mut current = self.sync_token.lock().unwrap_or_else(|e| e.into_inner());
                 if current.is_none() {
@@ -461,7 +473,7 @@ impl PanClient {
                 _ = stop.changed() => break,
             };
             let result = match fetched {
-                Ok((body, next_batch)) => self.process_fallback_sync(body, next_batch).await,
+                Ok(sync) => self.process_fallback_sync(sync).await,
                 Err(e) => Err(e),
             };
 
@@ -480,8 +492,9 @@ impl PanClient {
         debug!(user_id = %self.user_id, "fallback sync loop stopped");
     }
 
-    /// Fetch one fallback `/sync`; returns the body and its `next_batch`.
-    async fn fetch_fallback_sync(&self) -> Result<(Value, String)> {
+    /// Fetch one fallback `/sync`; returns the body, the `since` it used
+    /// and its `next_batch`.
+    async fn fetch_fallback_sync(&self) -> Result<FallbackSync> {
         let base = self.server_conf.homeserver.as_str().trim_end_matches('/');
         let since = self.sync_token.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let mut query = vec![
@@ -512,18 +525,40 @@ impl PanClient {
             .and_then(Value::as_str)
             .map(str::to_owned)
             .context("sync response has no next_batch")?;
-        Ok((body, next_batch))
+        Ok(FallbackSync { body, since, next_batch })
     }
 
     /// Feed a fallback sync to the OlmMachine, run the post-sync tasks, then
     /// save the new position.
-    async fn process_fallback_sync(self: &Arc<Self>, mut body: Value, next_batch: String) -> Result<()> {
+    async fn process_fallback_sync(self: &Arc<Self>, sync: FallbackSync) -> Result<()> {
+        let FallbackSync { mut body, since, next_batch } = sync;
         self.process_sync(&mut body).await?;
         self.clone().run_post_sync_tasks().await;
 
-        self.record_sync_token(&next_batch);
-        if let Err(e) = self.store.save_sync_token(&self.server_conf.name, &self.user_id, &next_batch).await {
-            warn!(user_id = %self.user_id, "cannot save sync token: {e}");
+        // Advance only if no client sync recorded a newer position while
+        // this one was processed. Going back would replay to-device events
+        // the client sync already fed to the OlmMachine, and replayed Olm
+        // messages fail to decrypt.
+        let position = {
+            let mut current = self.sync_token.lock().unwrap_or_else(|e| e.into_inner());
+            if *current == since {
+                *current = Some(next_batch);
+            }
+            current.clone()
+        };
+        // A stopped loop belongs to a removed or replaced client; don't
+        // write its position back after the session was purged.
+        if *self.stop_tx.borrow() {
+            return Ok(());
+        }
+        if let Some(position) = position {
+            if let Err(e) = self
+                .store
+                .save_fallback_sync_token(&self.server_conf.name, &self.user_id, &self.device_id, &position)
+                .await
+            {
+                warn!(user_id = %self.user_id, "cannot save sync token: {e}");
+            }
         }
         Ok(())
     }
@@ -2427,5 +2462,111 @@ mod tests {
         let (ct2, _) = PanClient::encrypt_attachment(data).await.unwrap();
         // Each encryption uses a fresh random IV/key so ciphertexts should differ.
         assert_ne!(ct1, ct2);
+    }
+}
+
+#[cfg(test)]
+mod fallback_sync_tests {
+    use super::*;
+    use std::net::{IpAddr, Ipv4Addr};
+    use wiremock::{matchers::any, Mock, MockServer, ResponseTemplate};
+
+    async fn make_client(mock: &MockServer, dir: &Path) -> Arc<PanClient> {
+        // Permissive homeserver for the OlmMachine's own requests.
+        Mock::given(any())
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                json!({"one_time_key_counts": {}, "device_keys": {}}),
+            ))
+            .mount(mock)
+            .await;
+        let conf = ServerConfig {
+            name: "test".to_owned(),
+            homeserver: url::Url::parse(&mock.uri()).unwrap(),
+            listen_address: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            listen_port: 8009,
+            proxy: None,
+            ssl: false,
+            ignore_verification: false,
+            tofu: false,
+            use_keyring: false,
+            search_requests: false,
+            index_encrypted_only: false,
+            indexing_batch_size: 100,
+            history_fetch_delay: 3.0,
+            drop_old_keys: false,
+        };
+        let store = Arc::new(PanStore::new(dir).await.unwrap());
+        let client = PanClient::new(
+            "@alice:localhost".to_owned(),
+            "DEVICE1".to_owned(),
+            "tok".to_owned(),
+            conf,
+            store,
+            dir,
+            HttpClient::new(),
+            None,
+        )
+        .await
+        .unwrap();
+        Arc::new(client)
+    }
+
+    fn fetched(since: Option<&str>, next_batch: &str) -> FallbackSync {
+        FallbackSync {
+            body: json!({"next_batch": next_batch}),
+            since: since.map(str::to_owned),
+            next_batch: next_batch.to_owned(),
+        }
+    }
+
+    async fn saved(client: &PanClient) -> Option<String> {
+        client.store.load_fallback_sync_token("test", "@alice:localhost", "DEVICE1").await.unwrap()
+    }
+
+    fn current(client: &PanClient) -> Option<String> {
+        client.sync_token.lock().unwrap().clone()
+    }
+
+    #[tokio::test]
+    async fn fallback_sync_advances_from_its_own_since() {
+        let mock = MockServer::start().await;
+        let dir = tempfile::TempDir::new().unwrap();
+        let client = make_client(&mock, dir.path()).await;
+        client.record_sync_token("s1");
+
+        client.process_fallback_sync(fetched(Some("s1"), "fb1")).await.unwrap();
+        assert_eq!(current(&client).as_deref(), Some("fb1"));
+        assert_eq!(saved(&client).await.as_deref(), Some("fb1"));
+    }
+
+    /// A client sync that records a newer position while a fallback sync is
+    /// processed wins: the fallback must not move the position back.
+    #[tokio::test]
+    async fn fallback_sync_never_moves_position_back_over_client_sync() {
+        let mock = MockServer::start().await;
+        let dir = tempfile::TempDir::new().unwrap();
+        let client = make_client(&mock, dir.path()).await;
+        client.record_sync_token("s1");
+
+        // Fallback fetched from s1; meanwhile a client sync recorded c2.
+        let sync = fetched(Some("s1"), "fb1");
+        client.record_sync_token("c2");
+        client.process_fallback_sync(sync).await.unwrap();
+
+        assert_eq!(current(&client).as_deref(), Some("c2"));
+        assert_eq!(saved(&client).await.as_deref(), Some("c2"), "the newer position is persisted");
+    }
+
+    /// A stopped loop (client removed or replaced) doesn't write its
+    /// position after the session may have been purged.
+    #[tokio::test]
+    async fn stopped_fallback_sync_does_not_persist() {
+        let mock = MockServer::start().await;
+        let dir = tempfile::TempDir::new().unwrap();
+        let client = make_client(&mock, dir.path()).await;
+
+        client.stop_sync();
+        client.process_fallback_sync(fetched(None, "fb1")).await.unwrap();
+        assert_eq!(saved(&client).await, None);
     }
 }

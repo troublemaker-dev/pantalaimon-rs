@@ -426,6 +426,13 @@ impl ProxyDaemon {
         {
             warn!(%user_id, %device_id, "Failed to delete access token: {e:#}");
         }
+        // The device's fallback sync position goes with its session: if the
+        // device comes back, a sync without `since` loses nothing.
+        if let Err(e) =
+            self.store.delete_fallback_sync_token(&self.server_conf.name, user_id, device_id).await
+        {
+            warn!(%user_id, %device_id, "Failed to delete fallback sync position: {e:#}");
+        }
         if remove_crypto_store {
             let crypto_dir = crate::client::crypto_store_dir(&self.data_dir, user_id, device_id);
             if let Err(e) = tokio::fs::remove_dir_all(&crypto_dir).await {

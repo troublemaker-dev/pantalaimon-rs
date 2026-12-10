@@ -125,6 +125,18 @@ impl PanStore {
                     token TEXT NOT NULL
                 );
 
+                -- Position of pantalaimon's own fallback /sync, per device:
+                -- a since token carries the device's to-device stream
+                -- position, so another device of the same user must not
+                -- reuse it.
+                CREATE TABLE IF NOT EXISTS fallbacksynctokens (
+                    server    TEXT NOT NULL,
+                    user_id   TEXT NOT NULL,
+                    device_id TEXT NOT NULL,
+                    token     TEXT NOT NULL,
+                    PRIMARY KEY (server, user_id, device_id)
+                );
+
                 CREATE TABLE IF NOT EXISTS panfetchertasks (
                     id             INTEGER PRIMARY KEY AUTOINCREMENT,
                     server_user_id INTEGER NOT NULL
@@ -454,6 +466,77 @@ impl PanStore {
                 )
                 .optional()?;
             Ok(token)
+        })
+        .await
+        .context("spawn_blocking panicked")?
+    }
+
+    /// Save the fallback sync position of one device.
+    pub async fn save_fallback_sync_token(
+        &self,
+        server: &str,
+        user_id: &str,
+        device_id: &str,
+        token: &str,
+    ) -> Result<()> {
+        let conn = self.conn.clone();
+        let args = [server, user_id, device_id, token].map(str::to_owned);
+        spawn_blocking(move || -> Result<()> {
+            let db = conn.lock().unwrap();
+            db.execute(
+                "INSERT INTO fallbacksynctokens(server, user_id, device_id, token)
+                 VALUES(?1, ?2, ?3, ?4)
+                 ON CONFLICT(server, user_id, device_id) DO UPDATE SET token=excluded.token",
+                params![args[0], args[1], args[2], args[3]],
+            )?;
+            Ok(())
+        })
+        .await
+        .context("spawn_blocking panicked")?
+    }
+
+    /// The saved fallback sync position of one device, if any.
+    pub async fn load_fallback_sync_token(
+        &self,
+        server: &str,
+        user_id: &str,
+        device_id: &str,
+    ) -> Result<Option<String>> {
+        let conn = self.conn.clone();
+        let args = [server, user_id, device_id].map(str::to_owned);
+        spawn_blocking(move || -> Result<Option<String>> {
+            let db = conn.lock().unwrap();
+            let token = db
+                .query_row(
+                    "SELECT token FROM fallbacksynctokens
+                     WHERE server = ?1 AND user_id = ?2 AND device_id = ?3",
+                    params![args[0], args[1], args[2]],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            Ok(token)
+        })
+        .await
+        .context("spawn_blocking panicked")?
+    }
+
+    /// Forget the fallback sync position of one device.
+    pub async fn delete_fallback_sync_token(
+        &self,
+        server: &str,
+        user_id: &str,
+        device_id: &str,
+    ) -> Result<()> {
+        let conn = self.conn.clone();
+        let args = [server, user_id, device_id].map(str::to_owned);
+        spawn_blocking(move || -> Result<()> {
+            let db = conn.lock().unwrap();
+            db.execute(
+                "DELETE FROM fallbacksynctokens
+                 WHERE server = ?1 AND user_id = ?2 AND device_id = ?3",
+                params![args[0], args[1], args[2]],
+            )?;
+            Ok(())
         })
         .await
         .context("spawn_blocking panicked")?
@@ -849,6 +932,18 @@ mod tests {
         store.save_sync_token("local", "@alice:localhost", "s123_456").await.unwrap();
         let got = store.load_sync_token("local", "@alice:localhost").await.unwrap();
         assert_eq!(got, Some("s123_456".to_owned()));
+    }
+
+    #[tokio::test]
+    async fn test_fallback_sync_token_is_per_device() {
+        let (store, _dir) = make_store().await;
+        store.save_fallback_sync_token("local", "@alice:localhost", "DEV1", "s1").await.unwrap();
+        store.save_fallback_sync_token("local", "@alice:localhost", "DEV1", "s2").await.unwrap();
+        let load = |d: &'static str| store.load_fallback_sync_token("local", "@alice:localhost", d);
+        assert_eq!(load("DEV1").await.unwrap().as_deref(), Some("s2"));
+        assert_eq!(load("DEV2").await.unwrap(), None, "another device never sees it");
+        store.delete_fallback_sync_token("local", "@alice:localhost", "DEV1").await.unwrap();
+        assert_eq!(load("DEV1").await.unwrap(), None);
     }
 
     #[tokio::test]

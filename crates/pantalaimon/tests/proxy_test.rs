@@ -2001,8 +2001,17 @@ async fn test_fallback_sync_runs_when_no_client_syncs() {
     assert_eq!(syncs[1].as_deref(), Some("fb"));
     assert_eq!(syncs[2].as_deref(), Some("fb+"));
 
-    let saved = daemon.store.load_sync_token("test", "@alice:localhost").await.unwrap();
+    let saved =
+        daemon.store.load_fallback_sync_token("test", "@alice:localhost", "DEVICE1").await.unwrap();
     assert!(saved.is_some_and(|t| t.starts_with("fb")), "position is persisted");
+
+    // Purging the session (logout, stale replacement) forgets the position,
+    // so another device of the same user never starts from it.
+    daemon.remove_client("@alice:localhost");
+    daemon.purge_session("@alice:localhost", "DEVICE1", false).await;
+    let saved =
+        daemon.store.load_fallback_sync_token("test", "@alice:localhost", "DEVICE1").await.unwrap();
+    assert_eq!(saved, None, "purge_session deletes the position");
 }
 
 /// The fallback sync continues from the last client sync's `next_batch`,
