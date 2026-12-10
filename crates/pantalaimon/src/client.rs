@@ -214,6 +214,9 @@ pub struct PanClient {
     /// messages on the session it creates), and keys are recorded only for
     /// events the OlmMachine actually received.
     to_device_lock: AsyncMutex<()>,
+    /// Consecutive client syncs whose to-device batch the OlmMachine
+    /// rejected (see `CLIENT_RECEIVE_FAILURE_LIMIT`). Reset on success.
+    client_receive_failures: std::sync::atomic::AtomicU32,
     /// Test hook: make `receive_sync_changes` fail.
     #[cfg(test)]
     pub(crate) fail_receive_sync_changes: AtomicBool,
@@ -269,6 +272,13 @@ impl SeenToDevice {
         true
     }
 }
+
+/// Consecutive client syncs failed because the OlmMachine rejected their
+/// to-device batch before pantalaimon gives up on that batch and hands the
+/// response to the client anyway. `receive_sync_changes` only fails on
+/// crypto-store errors (disk full, corrupt store), which are usually
+/// persistent; failing every sync would starve the client of room data.
+const CLIENT_RECEIVE_FAILURE_LIMIT: u32 = 3;
 
 /// Most to-device events kept queued for the Matrix client (see
 /// `PanClient::deliver_queued_to_device`); the oldest are dropped beyond.
@@ -406,6 +416,7 @@ impl PanClient {
             stop_tx: watch::Sender::new(false),
             seen_to_device: std::sync::Mutex::new(SeenToDevice::default()),
             to_device_lock: AsyncMutex::new(()),
+            client_receive_failures: std::sync::atomic::AtomicU32::new(0),
             #[cfg(test)]
             fail_receive_sync_changes: AtomicBool::new(false),
             #[cfg(test)]
@@ -674,6 +685,26 @@ impl PanClient {
             let next_batch = body.get("next_batch").and_then(|v| v.as_str()).map(str::to_owned);
             let result = client.process_sync_keyed(&mut body, false).await;
             let received = result.as_ref().is_ok_and(|o| o.received);
+            // After `CLIENT_RECEIVE_FAILURE_LIMIT` failures in a row, stop
+            // failing the client's syncs: the store is likely broken for
+            // good, and room data matters more than this batch.
+            let give_up = if received {
+                client.client_receive_failures.store(0, Ordering::SeqCst);
+                false
+            } else {
+                let failures = client.client_receive_failures.fetch_add(1, Ordering::SeqCst) + 1;
+                if failures >= CLIENT_RECEIVE_FAILURE_LIMIT {
+                    tracing::error!(
+                        user_id = %client.user_id, failures,
+                        "crypto store keeps rejecting to-device events; passing the sync through, \
+                         this batch's to-device events (room keys, Olm messages) are lost"
+                    );
+                    true
+                } else {
+                    false
+                }
+            };
+            let received = received || give_up;
             if let (true, Some(next_batch)) = (received, &next_batch) {
                 client.deliver_queued_to_device(since.as_deref(), next_batch, &mut body).await;
             }
@@ -688,14 +719,15 @@ impl PanClient {
                     client.persist_sync_position().await;
                 }
             }
+
             // If the OlmMachine didn't take the to-device events, the client
             // must not get this response: its next request would send this
             // `next_batch` as `since`, and the homeserver would delete the
             // events. Failing the request makes it retry the same `since`,
             // and the homeserver delivers the batch again (its keys weren't
             // recorded, so it is fed again).
-            let result = result.and_then(|outcome| {
-                if outcome.received {
+            let result = result.and_then(|_| {
+                if received {
                     Ok(())
                 } else {
                     Err(anyhow::anyhow!("OlmMachine did not take the to-device events"))
@@ -3134,6 +3166,34 @@ mod fallback_sync_tests {
         assert!(result.is_err());
         assert_eq!(current(&client).as_deref(), Some("s1"));
         assert_eq!(saved(&client).await, None);
+    }
+
+    /// A crypto store that keeps rejecting to-device events fails the
+    /// client's syncs only `CLIENT_RECEIVE_FAILURE_LIMIT - 1` times in a
+    /// row; after that the response goes through, so room data keeps
+    /// flowing. A success resets the count.
+    #[tokio::test]
+    async fn persistent_receive_failure_passes_client_sync_through() {
+        let mock = MockServer::start().await;
+        let dir = tempfile::TempDir::new().unwrap();
+        let client = make_client(&mock, dir.path()).await;
+        let sync = |n: u32| json!({"next_batch": format!("c{n}"), "to_device": {"events": [olm_event("p")]}});
+
+        client.fail_receive_sync_changes.store(true, Ordering::SeqCst);
+        for n in 1..CLIENT_RECEIVE_FAILURE_LIMIT {
+            let (_, result) = client.process_client_sync(None, sync(n)).await.unwrap();
+            assert!(result.is_err(), "failure {n} is retried");
+        }
+        let (body, result) = client.process_client_sync(None, sync(9)).await.unwrap();
+        result.expect("passed through at the limit");
+        assert_eq!(body["next_batch"], "c9");
+        assert_eq!(saved(&client).await, None, "no position saved for a lost batch");
+
+        client.fail_receive_sync_changes.store(false, Ordering::SeqCst);
+        client.process_client_sync(None, sync(10)).await.unwrap().1.unwrap();
+        client.fail_receive_sync_changes.store(true, Ordering::SeqCst);
+        let (_, result) = client.process_client_sync(None, sync(11)).await.unwrap();
+        assert!(result.is_err(), "the count restarts after a success");
     }
 
     /// A stopped loop (client removed or replaced) doesn't write its
