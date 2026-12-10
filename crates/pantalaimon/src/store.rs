@@ -476,7 +476,8 @@ impl PanStore {
     }
 
     /// Save the sync position of one device, with the keys of the most
-    /// recently processed to-device events.
+    /// recently processed to-device events, unless `still_wanted` (called
+    /// with the database locked) returns `false`.
     pub async fn save_sync_position(
         &self,
         server: &str,
@@ -484,12 +485,18 @@ impl PanStore {
         device_id: &str,
         token: &str,
         seen: &[String],
+        still_wanted: impl FnOnce() -> bool + Send + 'static,
     ) -> Result<()> {
         let conn = self.conn.clone();
         let seen = serde_json::to_string(seen)?;
         let args = [server, user_id, device_id, token, &seen].map(str::to_owned);
         spawn_blocking(move || -> Result<()> {
             let db = conn.lock().unwrap();
+            // Checked with the connection locked, so the write is ordered
+            // against a concurrent delete of the row.
+            if !still_wanted() {
+                return Ok(());
+            }
             db.execute(
                 "INSERT INTO syncpositions(server, user_id, device_id, token, seen)
                  VALUES(?1, ?2, ?3, ?4, ?5)
@@ -943,11 +950,18 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_sync_position_not_written_when_unwanted() {
+        let (store, _dir) = make_store().await;
+        store.save_sync_position("local", "@alice:localhost", "DEV1", "s1", &[], || false).await.unwrap();
+        assert_eq!(store.load_sync_position("local", "@alice:localhost", "DEV1").await.unwrap(), None);
+    }
+
+    #[tokio::test]
     async fn test_sync_position_is_per_device() {
         let (store, _dir) = make_store().await;
         let seen = vec!["k1".to_owned()];
-        store.save_sync_position("local", "@alice:localhost", "DEV1", "s1", &[]).await.unwrap();
-        store.save_sync_position("local", "@alice:localhost", "DEV1", "s2", &seen).await.unwrap();
+        store.save_sync_position("local", "@alice:localhost", "DEV1", "s1", &[], || true).await.unwrap();
+        store.save_sync_position("local", "@alice:localhost", "DEV1", "s2", &seen, || true).await.unwrap();
         let load = |d: &'static str| store.load_sync_position("local", "@alice:localhost", d);
         assert_eq!(load("DEV1").await.unwrap(), Some(("s2".to_owned(), seen)));
         assert_eq!(load("DEV2").await.unwrap(), None, "another device never sees it");

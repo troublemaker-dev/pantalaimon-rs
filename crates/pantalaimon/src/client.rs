@@ -214,6 +214,9 @@ pub struct PanClient {
     /// messages on the session it creates), and keys are recorded only for
     /// events the OlmMachine actually received.
     to_device_lock: AsyncMutex<()>,
+    /// Test hook: make `receive_sync_changes` fail.
+    #[cfg(test)]
+    fail_receive_sync_changes: AtomicBool,
 }
 
 /// How many processed to-device events [`SeenToDevice`] remembers. A sync
@@ -282,6 +285,16 @@ fn to_device_key(event: &Value) -> Option<String> {
         hasher.update([0u8]);
     }
     Some(hasher.finalize().iter().map(|b| format!("{b:02x}")).collect())
+}
+
+/// What `process_sync_keyed` did with a response's to-device part.
+struct ToDeviceOutcome {
+    /// Keys of the to-device events fed to the OlmMachine (after dedupe).
+    keys: Vec<String>,
+    /// `false` if `receive_sync_changes` failed: the OlmMachine may not have
+    /// stored this batch's to-device events, so the sync position must not
+    /// move past it (the homeserver would delete them).
+    received: bool,
 }
 
 /// One fetched fallback `/sync` response.
@@ -385,6 +398,8 @@ impl PanClient {
             stop_tx: watch::Sender::new(false),
             seen_to_device: std::sync::Mutex::new(SeenToDevice::default()),
             to_device_lock: AsyncMutex::new(()),
+            #[cfg(test)]
+            fail_receive_sync_changes: AtomicBool::new(false),
         })
     }
 
@@ -620,8 +635,13 @@ impl PanClient {
     /// save the new position.
     async fn process_fallback_sync(self: &Arc<Self>, sync: FallbackSync) -> Result<()> {
         let FallbackSync { mut body, since, next_batch } = sync;
-        self.process_sync_keyed(&mut body).await?;
+        let outcome = self.process_sync_keyed(&mut body).await?;
         self.clone().run_post_sync_tasks().await;
+        if !outcome.received {
+            // Keep the position: the next fallback sync (after the loop's
+            // backoff) fetches the same batch again from the same `since`.
+            anyhow::bail!("OlmMachine did not take the to-device events; retrying this batch");
+        }
         self.commit_sync_position(Some(&since), &next_batch, true).await;
         Ok(())
     }
@@ -638,10 +658,15 @@ impl PanClient {
         tokio::spawn(async move {
             let next_batch = body.get("next_batch").and_then(|v| v.as_str()).map(str::to_owned);
             let result = client.process_sync_keyed(&mut body).await;
-            if let (Ok(keys), Some(next_batch)) = (&result, next_batch) {
-                // Save only when this batch fed new to-device events: only
+            if let (Ok(outcome), Some(next_batch)) = (&result, next_batch) {
+                // If the OlmMachine didn't take the to-device events, don't
+                // record the position: the fallback sync must not continue
+                // past them (the client moves its own `since` regardless).
+                // Save only when the batch fed new to-device events: only
                 // then can a replay after a restart do harm.
-                client.commit_sync_position(None, &next_batch, !keys.is_empty()).await;
+                if outcome.received {
+                    client.commit_sync_position(None, &next_batch, !outcome.keys.is_empty()).await;
+                }
             }
             (body, result.map(|_| ()))
         })
@@ -666,9 +691,7 @@ impl PanClient {
             }
             current.clone()
         };
-        // A stopped loop belongs to a removed or replaced client; don't
-        // write its position back after the session was purged.
-        if !persist || *self.stop_tx.borrow() {
+        if !persist {
             return;
         }
         let Some(position) = position else { return };
@@ -678,7 +701,15 @@ impl PanClient {
         let seen = self.seen_to_device.lock().unwrap_or_else(|e| e.into_inner()).recent(PERSISTED_SEEN_KEYS);
         if let Err(e) = self
             .store
-            .save_sync_position(&self.server_conf.name, &self.user_id, &self.device_id, &position, &seen)
+            .save_sync_position(&self.server_conf.name, &self.user_id, &self.device_id, &position, &seen, {
+                // A stopped client was removed or replaced, and its session
+                // may be purged; don't write its position back. Checked
+                // under the store's lock: every purge stops the client
+                // first, so the delete either follows this write or sees it
+                // skipped.
+                let stop = self.stop_tx.subscribe();
+                move || !*stop.borrow()
+            })
             .await
         {
             warn!(user_id = %self.user_id, "cannot save sync token: {e}");
@@ -701,6 +732,8 @@ impl PanClient {
     pub async fn process_sync(&self, body: &mut Value) -> Result<()> {
         self.process_sync_keyed(body).await.map(|_| ())
     }
+
+
 
     /// Drop to-device events already processed (or repeated within this
     /// batch) from `body`. Returns the keys of the events kept; the caller
@@ -730,9 +763,11 @@ impl PanClient {
         kept_keys
     }
 
-    /// `process_sync`, returning the keys of the to-device events it fed to
-    /// the OlmMachine (see `dedupe_to_device`).
-    async fn process_sync_keyed(&self, body: &mut Value) -> Result<Vec<String>> {
+    /// `process_sync`, reporting what happened to the to-device part (see
+    /// `dedupe_to_device`). A failed `receive_sync_changes` is reported in
+    /// the outcome rather than as `Err`, so the rest of the response (room
+    /// decryption) is still processed for the client.
+    async fn process_sync_keyed(&self, body: &mut Value) -> Result<ToDeviceOutcome> {
         let t0 = std::time::Instant::now();
         // Step 0 — drop to-device events another sync already processed.
         // The lock is held through step 2, so concurrent syncs feed each
@@ -776,8 +811,21 @@ impl PanClient {
             unused_fallback_keys: None,
             next_batch_token: next_batch,
         };
-        match self.olm.receive_sync_changes(sync_changes, &decryption_settings).await {
-            Ok(_) => {
+        let receive_result: Result<()> = self
+            .olm
+            .receive_sync_changes(sync_changes, &decryption_settings)
+            .await
+            .map(|_| ())
+            .map_err(Into::into);
+        #[cfg(test)]
+        let receive_result = if self.fail_receive_sync_changes.load(Ordering::SeqCst) {
+            Err(anyhow::anyhow!("injected receive_sync_changes failure"))
+        } else {
+            receive_result
+        };
+        let to_device_received = receive_result.is_ok();
+        match receive_result {
+            Ok(()) => {
                 // Only now are these events processed; a retry of a sync
                 // that failed before this point feeds them again.
                 let mut seen = self.seen_to_device.lock().unwrap_or_else(|e| e.into_inner());
@@ -893,7 +941,7 @@ impl PanClient {
         // deferred to run_post_sync_tasks.
 
         debug!(elapsed_ms = t0.elapsed().as_millis(), "process_sync total");
-        Ok(to_device_keys)
+        Ok(ToDeviceOutcome { keys: to_device_keys, received: to_device_received })
     }
 
     /// Decrypt a paginated-history event (same logic as sync timeline decryption).
@@ -2752,7 +2800,7 @@ mod fallback_sync_tests {
         let key = to_device_key(&event).unwrap();
         client
             .store
-            .save_sync_position("test", "@alice:localhost", "DEVICE1", "fb1", &[key])
+            .save_sync_position("test", "@alice:localhost", "DEVICE1", "fb1", &[key], || true)
             .await
             .unwrap();
 
@@ -2822,6 +2870,51 @@ mod fallback_sync_tests {
         }
         assert_eq!(saved_full(&client).await, Some(("c7".to_owned(), vec![key])));
         assert!(client.seen_to_device.lock().unwrap().contains(&to_device_key(&olm_event("b2")).unwrap()));
+    }
+
+    /// If the OlmMachine fails to take a fallback batch's to-device events,
+    /// the position stays put (so the homeserver keeps them), the loop gets
+    /// an error to back off on, and the retry feeds the same events again.
+    #[tokio::test]
+    async fn failed_receive_keeps_fallback_position_and_retries() {
+        let mock = MockServer::start().await;
+        let dir = tempfile::TempDir::new().unwrap();
+        let client = make_client(&mock, dir.path()).await;
+        client.record_sync_token("s1");
+        let batch = || FallbackSync {
+            body: json!({"next_batch": "fb1", "to_device": {"events": [olm_event("r1")]}}),
+            since: Some("s1".to_owned()),
+            next_batch: "fb1".to_owned(),
+        };
+
+        client.fail_receive_sync_changes.store(true, Ordering::SeqCst);
+        assert!(client.process_fallback_sync(batch()).await.is_err());
+        assert_eq!(current(&client).as_deref(), Some("s1"), "position not advanced");
+        assert_eq!(saved(&client).await, None, "nothing persisted");
+
+        client.fail_receive_sync_changes.store(false, Ordering::SeqCst);
+        let mut retry = batch();
+        let outcome = client.process_sync_keyed(&mut retry.body).await.unwrap();
+        assert_eq!(outcome.keys.len(), 1, "the retried event is not dropped as seen");
+        assert!(outcome.received);
+    }
+
+    /// A client sync whose to-device events the OlmMachine failed to take
+    /// still returns the body, but doesn't record its position.
+    #[tokio::test]
+    async fn failed_receive_on_client_sync_does_not_record_position() {
+        let mock = MockServer::start().await;
+        let dir = tempfile::TempDir::new().unwrap();
+        let client = make_client(&mock, dir.path()).await;
+        client.record_sync_token("s1");
+
+        client.fail_receive_sync_changes.store(true, Ordering::SeqCst);
+        let body = json!({"next_batch": "c2", "to_device": {"events": [olm_event("r2")]}});
+        let (body, result) = client.process_client_sync(body).await.unwrap();
+        result.unwrap();
+        assert_eq!(body["next_batch"], "c2");
+        assert_eq!(current(&client).as_deref(), Some("s1"));
+        assert_eq!(saved(&client).await, None);
     }
 
     /// A stopped loop (client removed or replaced) doesn't write its
