@@ -27,3 +27,14 @@ jobs:
 
       - name: Test
         run: cargo test --all
+
+      # The D-Bus server (dbus/server.rs) only compiles with the `ui` feature,
+      # and tests/dbus_test.rs needs a dbus-daemon binary to start a private bus.
+      - name: Install dbus-daemon
+        run: sudo apt-get update && sudo apt-get install -y dbus
+
+      - name: Build (ui feature)
+        run: cargo build --all --features pantalaimon/ui
+
+      - name: Test (ui feature)
+        run: cargo test --all --features pantalaimon/ui

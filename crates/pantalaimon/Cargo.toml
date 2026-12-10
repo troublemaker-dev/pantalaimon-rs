@@ -59,6 +59,8 @@ clap = { workspace = true }
 clap_mangen = { workspace = true }
 
 [dev-dependencies]
+# D-Bus client for tests/dbus_test.rs (same features as panctl uses).
+zbus = { version = "6", default-features = false, features = ["tokio", "proxy"] }
 tempfile = "3"
 wiremock = "0.6"
 tower = { version = "0.5", features = ["util"] }

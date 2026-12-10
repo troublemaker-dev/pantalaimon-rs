@@ -21,6 +21,33 @@ between two independent parties.
 No container, network access, or setup is required for this layer. It's
 fully hermetic and safe to run anywhere, including CI.
 
+## 1a. D-Bus test (`crates/pantalaimon/tests/dbus_test.rs`)
+
+Exercises the `org.pantalaimon1` D-Bus surface end to end: it starts a
+private `dbus-daemon`, runs the real `DbusServer` against it, and acts as a
+client the same way panctl does (proxy method calls on both interfaces, plus
+a signal match rule and `MessageStream`). It checks that method calls return
+data or forward `UiToDaemon` commands, and that `DaemonToUi` messages come
+out as the right signals with the right arguments.
+
+It only compiles on Linux with the `ui` feature, and needs `dbus-daemon` on
+`PATH` (the `dbus` package on Debian/Ubuntu):
+
+```bash
+cargo test --features ui --test dbus_test
+```
+
+On macOS, run it in a Linux container, for example:
+
+```bash
+container run --rm -v "$PWD":/src -w /src -e CARGO_TARGET_DIR=/target \
+  docker.io/library/rust:1-slim-trixie sh -c \
+  'apt-get update && apt-get install -y dbus pkg-config libssl-dev libsqlite3-dev \
+   && cargo test --features ui --test dbus_test'
+```
+
+CI runs it on every push (`cargo test --all --features pantalaimon/ui`).
+
 ## 2. Real key-exchange tests (`crates/pantalaimon/tests/key_exchange_test.rs`)
 
 These stand up **two independent `PanClient`/`OlmMachine` identities**
