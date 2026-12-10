@@ -652,7 +652,7 @@ impl PanClient {
             // backoff) fetches the same batch again from the same `since`.
             anyhow::bail!("OlmMachine did not take the to-device events; retrying this batch");
         }
-        self.commit_sync_position(Some(&since), &next_batch, true).await;
+        self.commit_sync_position(&since, &next_batch, true).await;
         Ok(())
     }
 
@@ -675,14 +675,15 @@ impl PanClient {
             if let (Ok(_), Some(next_batch)) = (&result, &next_batch) {
                 client.deliver_queued_to_device(since.as_deref(), next_batch, &mut body).await;
             }
-            if let (Ok(outcome), Some(next_batch)) = (&result, next_batch) {
-                // If the OlmMachine didn't take the to-device events, don't
-                // record the position: the fallback sync must not continue
-                // past them (the client moves its own `since` regardless).
-                // Save only when the batch fed new to-device events: only
-                // then can a replay after a restart do harm.
-                if outcome.received {
-                    client.commit_sync_position(None, &next_batch, !outcome.keys.is_empty()).await;
+
+            // The position doesn't move to this response's `next_batch`: the
+            // client may never get the response (see `record_client_since`).
+            // Save the current position with the new keys, though, when the
+            // batch fed new to-device events: only then can a replay after a
+            // restart do harm.
+            if let Ok(outcome) = &result {
+                if outcome.received && !outcome.keys.is_empty() {
+                    client.persist_sync_position().await;
                 }
             }
             (body, result.map(|_| ()))
@@ -769,26 +770,53 @@ impl PanClient {
         body["to_device"]["events"] = Value::Array(events);
     }
 
+    /// A client sync request with `since` proves the client received the
+    /// response that ended at `since`; make it the sync position, before
+    /// the request is forwarded (a long-poll that never gets answered still
+    /// counts).
+    ///
+    /// Not the response's `next_batch`: the client may never read that
+    /// response (an app suspended mid-poll), and a fallback sync from there
+    /// would make the homeserver delete the batch the client never got. From
+    /// `since`, the fallback refetches that batch and queues it for the
+    /// client. A client coming back with an older `since` moves the
+    /// position back; the replay that follows is kept out of the OlmMachine
+    /// by the to-device dedupe and out of the queue by its unique key.
+    pub async fn record_client_since(&self, since: &str) {
+        let _guard = self.to_device_lock.lock().await;
+        *self.sync_token.lock().unwrap_or_else(|e| e.into_inner()) = Some(since.to_owned());
+    }
+
+    /// Save the current sync position with the most recent processed
+    /// to-device keys.
+    async fn persist_sync_position(&self) {
+        let _guard = self.to_device_lock.lock().await;
+        self.save_position_locked().await;
+    }
+
     /// Record `next_batch` as the sync position and, if `persist`, save it
     /// with the most recent processed to-device keys.
     ///
-    /// `fetched_since` is the `since` a fallback sync used: the position
-    /// advances only if it is still that, so a client sync that recorded a
-    /// newer position meanwhile isn't overwritten (going back would replay
-    /// to-device events). A client sync passes `None` and always advances:
-    /// the fallback never runs during one, so its `next_batch` is newest.
-    async fn commit_sync_position(&self, fetched_since: Option<&Option<String>>, next_batch: &str, persist: bool) {
+    /// `fetched_since` is the `since` the fallback sync used: the position
+    /// advances only if it is still that, so a client sync that recorded its
+    /// own position meanwhile isn't overwritten.
+    async fn commit_sync_position(&self, fetched_since: &Option<String>, next_batch: &str, persist: bool) {
         let _guard = self.to_device_lock.lock().await;
-        let position = {
+        {
             let mut current = self.sync_token.lock().unwrap_or_else(|e| e.into_inner());
-            if fetched_since.is_none_or(|since| *current == *since) {
+            if *current == *fetched_since {
                 *current = Some(next_batch.to_owned());
             }
-            current.clone()
-        };
-        if !persist {
-            return;
         }
+        if persist {
+            self.save_position_locked().await;
+        }
+    }
+
+    /// Save the current sync position with the most recent processed
+    /// to-device keys. Call with `to_device_lock` held.
+    async fn save_position_locked(&self) {
+        let position = self.sync_token.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let Some(position) = position else { return };
         // The latest batches stay on the homeserver until a sync sends a
         // `since` past them, so after a restart they can be delivered
@@ -910,8 +938,17 @@ impl PanClient {
             unused_fallback_keys: None,
             next_batch_token: next_batch,
         };
-        let queued = if queue_for_client && !new_events.is_empty() {
-            self.queue_for_client(new_events.clone()).await
+        // Every event the fallback takes, not only the ones new to the
+        // OlmMachine: a batch the client never received (its response was
+        // lost) is refetched by the fallback, and the OlmMachine has seen it
+        // already. The queue's unique key drops what is already queued.
+        let queued = if queue_for_client {
+            let taken: Vec<(Option<String>, Value)> = body
+                .pointer("/to_device/events")
+                .and_then(|v| v.as_array())
+                .map(|events| events.iter().map(|e| (to_device_key(e), e.clone())).collect())
+                .unwrap_or_default();
+            if taken.is_empty() { Ok(()) } else { self.queue_for_client(taken).await }
         } else {
             Ok(())
         };
@@ -2931,8 +2968,10 @@ mod fallback_sync_tests {
         client.store.load_sync_position("test", "@alice:localhost", "DEVICE1").await.unwrap()
     }
 
-    /// A client sync that fed new to-device events saves its position with
-    /// their keys, so a restart doesn't replay the client's last batch.
+    /// A client sync that fed new to-device events saves the position (the
+    /// request's `since`, not the response's `next_batch`) with their keys,
+    /// so a restart doesn't replay the client's last batch into the
+    /// OlmMachine.
     #[tokio::test]
     async fn client_sync_with_to_device_events_saves_position_and_keys() {
         let mock = MockServer::start().await;
@@ -2941,16 +2980,19 @@ mod fallback_sync_tests {
         let event = olm_event("b1");
         let key = to_device_key(&event).unwrap();
 
+        client.record_client_since("c4").await;
         let body = json!({"next_batch": "c5", "to_device": {"events": [event]}});
-        let (_, result) = client.process_client_sync(None, body).await.unwrap();
+        let (_, result) = client.process_client_sync(Some("c4".to_owned()), body).await.unwrap();
         result.unwrap();
-        assert_eq!(saved_full(&client).await, Some(("c5".to_owned(), vec![key])));
+        assert_eq!(current(&client).as_deref(), Some("c4"), "position is the acknowledged since");
+        assert_eq!(saved_full(&client).await, Some(("c4".to_owned(), vec![key])));
 
-        // A batch with nothing new advances in memory only.
+        // A batch with nothing new is not written.
+        client.record_client_since("c5").await;
         let body = json!({"next_batch": "c6", "to_device": {"events": []}});
-        client.process_client_sync(None, body).await.unwrap().1.unwrap();
-        assert_eq!(current(&client).as_deref(), Some("c6"));
-        assert_eq!(saved_full(&client).await.map(|(t, _)| t).as_deref(), Some("c5"));
+        client.process_client_sync(Some("c5".to_owned()), body).await.unwrap().1.unwrap();
+        assert_eq!(current(&client).as_deref(), Some("c5"));
+        assert_eq!(saved_full(&client).await.map(|(t, _)| t).as_deref(), Some("c4"));
     }
 
     /// If the client disconnects, axum drops the handler future; the
@@ -2964,16 +3006,17 @@ mod fallback_sync_tests {
         let event = olm_event("b2");
         let key = to_device_key(&event).unwrap();
 
+        client.record_client_since("c6").await;
         let body = json!({"next_batch": "c7", "to_device": {"events": [event]}});
         // First poll spawns the task, then the caller goes away.
-        let _ = tokio::time::timeout(Duration::ZERO, client.process_client_sync(None, body)).await;
+        let _ = tokio::time::timeout(Duration::ZERO, client.process_client_sync(Some("c6".to_owned()), body)).await;
 
         let deadline = Instant::now() + Duration::from_secs(5);
         while saved_full(&client).await.is_none() {
             assert!(Instant::now() < deadline, "processing did not finish");
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        assert_eq!(saved_full(&client).await, Some(("c7".to_owned(), vec![key])));
+        assert_eq!(saved_full(&client).await, Some(("c6".to_owned(), vec![key])));
         assert!(client.seen_to_device.lock().unwrap().contains(&to_device_key(&olm_event("b2")).unwrap()));
     }
 

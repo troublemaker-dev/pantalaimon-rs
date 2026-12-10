@@ -425,6 +425,12 @@ pub async fn sync(
         None => None,
     };
     let _sync_guard = client.as_ref().map(|c| c.client_sync_guard());
+    let since = url::form_urlencoded::parse(req.uri().query().unwrap_or("").as_bytes())
+        .find(|(k, _)| k == "since")
+        .map(|(_, v)| v.into_owned());
+    if let (Some(client), Some(since)) = (&client, &since) {
+        client.record_client_since(since).await;
+    }
 
     // Forward the sync request to the homeserver.
     let (parts, body) = req.into_parts();
@@ -461,10 +467,7 @@ pub async fn sync(
                     let t_process = std::time::Instant::now();
                     // Processed in its own task (see `process_client_sync`),
                     // which also records and saves the sync position.
-                    let since = url::form_urlencoded::parse(parts.uri.query().unwrap_or("").as_bytes())
-                        .find(|(k, _)| k == "since")
-                        .map(|(_, v)| v.into_owned());
-                    let body_json = match client.process_client_sync(since, body_json).await {
+                    let body_json = match client.process_client_sync(since.clone(), body_json).await {
                         Some((body, Ok(()))) => Some(body),
                         Some((_, Err(e))) => {
                             warn!("process_sync error: {e}");

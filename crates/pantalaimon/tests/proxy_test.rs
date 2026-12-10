@@ -2014,8 +2014,9 @@ async fn test_fallback_sync_runs_when_no_client_syncs() {
     assert_eq!(saved, None, "purge_session deletes the position");
 }
 
-/// The fallback sync continues from the last client sync's `next_batch`,
-/// and never runs while a client sync is in flight.
+/// The fallback sync continues from the last client sync's `since` (what
+/// the client acknowledged), and never runs while a client sync is in
+/// flight.
 #[tokio::test]
 async fn test_fallback_sync_follows_client_and_pauses_for_it() {
     let mock = MockServer::start().await;
@@ -2041,7 +2042,11 @@ async fn test_fallback_sync_follows_client_and_pauses_for_it() {
     );
 
     let syncs = wait_for_fallback_syncs(&mock, 1).await;
-    assert_eq!(syncs[0].as_deref(), Some("c1+"), "fallback continues from the client's position");
+    assert_eq!(
+        syncs[0].as_deref(),
+        Some("c1"),
+        "fallback continues from the client's acknowledged position (its last since)"
+    );
 }
 
 /// Removing the client (logout, replacement) stops its fallback sync loop.
@@ -2230,4 +2235,59 @@ async fn test_fallback_sync_pauses_for_client_sync_with_new_token() {
         fallback_syncs(&mock).await.is_empty(),
         "no fallback sync while a client sync with a new token is in flight"
     );
+}
+
+/// The client's last response may never reach it (an app suspended
+/// mid-poll). The fallback then continues from the client's `since`, not
+/// that response's `next_batch`, refetches the batch the client never got
+/// and queues it, so the client still gets those events when it resumes,
+/// although the homeserver has deleted them meanwhile.
+#[tokio::test]
+async fn test_lost_client_response_events_reach_client_via_fallback_queue() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let mock = MockServer::start().await;
+    mount_crypto_noise(&mock).await;
+    let client_calls = Arc::new(AtomicUsize::new(0));
+    let calls = client_calls.clone();
+    Mock::given(method("GET"))
+        .and(path("/_matrix/client/v3/sync"))
+        .respond_with(move |req: &wiremock::Request| {
+            let is_fallback = req.url.query_pairs().any(|(k, _)| k == "filter");
+            let since = req.url.query_pairs().find(|(k, _)| k == "since").map(|(_, v)| v.into_owned());
+            let (events, next) = if is_fallback {
+                // Nobody sent since=c5, so the c5 batch is still there for
+                // a sync from c4; after that the fallback has moved past it.
+                match since.as_deref() {
+                    Some("c4") => (vec![olm_to_device("lost")], "f1".to_owned()),
+                    other => (vec![], format!("{}_n", other.unwrap_or("f"))),
+                }
+            } else if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                // First client sync c4 -> c5 carries the event; the client
+                // never reads this response.
+                (vec![olm_to_device("lost")], "c5".to_owned())
+            } else {
+                // By now the fallback synced past the batch: deleted.
+                (vec![], "c6".to_owned())
+            };
+            ResponseTemplate::new(200)
+                .set_body_json(json!({"next_batch": next, "to_device": {"events": events}}))
+                .set_delay(Duration::from_millis(20))
+        })
+        .mount(&mock)
+        .await;
+    let (daemon, router, _dir) = make_daemon(&mock).await;
+    let router = do_login(router, &mock).await;
+
+    // c4 -> c5 with the event; pretend the client never got the body.
+    let _lost = router.clone().oneshot(client_sync("c4")).await.unwrap();
+
+    let client = daemon.pan_clients.get("@alice:localhost").unwrap().clone();
+    client.set_fallback_sync_idle(Duration::from_millis(10));
+    let syncs = wait_for_fallback_syncs(&mock, 2).await;
+    assert_eq!(syncs[0].as_deref(), Some("c4"), "fallback starts from the client's since");
+
+    // The client resumes from c4: the homeserver has nothing any more, the
+    // queue has the event.
+    let body = body_json(router.oneshot(client_sync("c4")).await.unwrap()).await;
+    assert_eq!(to_device_bodies(&body), ["lost"]);
 }
