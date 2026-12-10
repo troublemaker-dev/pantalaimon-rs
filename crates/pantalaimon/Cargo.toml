@@ -1,6 +1,6 @@
 [package]
 name = "pantalaimon"
-version = "0.11.0"
+version = "0.12.0"
 edition = "2021"
 description = "E2E encryption-aware Matrix reverse proxy daemon"
 license = "Apache-2.0"

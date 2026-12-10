@@ -1,6 +1,6 @@
 [package]
 name = "panctl"
-version = "0.11.0"
+version = "0.12.0"
 edition = "2021"
 description = "Control tool for pantalaimon via D-Bus"
 license = "Apache-2.0"

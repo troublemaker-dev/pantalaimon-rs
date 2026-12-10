@@ -4,9 +4,23 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## Unreleased
+## 0.12.0 2026-12-10
+
+### Added
+- `Tofu` config option: trust a user's devices automatically the first time they are seen. Devices added later, or a key that no longer matches, still require manual verification.
+- `panctl watch`: prints daemon events (blocked sends, SAS invites, emoji comparison, verification done, device updates) as they happen, with the follow-up command to run.
+- After a self-verification SAS flow completes, pantalaimon requests the cross-signing secrets from the other session, so a newly verified device gets them without the recovery key. `panctl request-missing-secrets` retries this manually.
+- `panctl bootstrap-cross-signing`: create a cross-signing identity from scratch. Handles a `m.login.dummy` user-interactive auth challenge; other challenges fail with an error, because pantalaimon holds only an access token, not the password.
+- When an event can't be decrypted because its room key is missing, pantalaimon now requests the key from other devices instead of only logging the failure.
+- `/logout` and `/logout/all` are intercepted, so the session's access token, keyring entry and crypto store are removed instead of being restored as dead sessions on restart.
 
 ### Fixed
+- An encryption error while sending now returns `500 M_UNKNOWN` instead of forwarding the message to the homeserver **in plain text**.
+- `panctl send-anyways` and `cancel-sending` wait for the daemon's answer and report errors such as an expired pending send, instead of always printing a fixed message.
+- The unverified-device send block now waits 120 seconds (was 30) for a `send-anyways` or `cancel-sending` decision.
+- `recover-identity` now signs the device with the recovered identity, so other clients see it as verified.
+- Device lists are queried before encrypting, so messages are encrypted for all of the room members' devices.
+- Concurrent post-sync tasks on the same client could stall; they now run one at a time.
 - `UseKeyring = True` now stores access tokens in the OS keyring (Keychain, Credential Manager, Secret Service). Previously the keyring crate ran on its in-memory mock store and every token stayed in plain text in `pan.db`.
 - Sessions that a client resumes without logging in through pantalaimon (no saved session, e.g. after the data directory was reset) now get an encryption client. The lookup called `/_matrix/client/v3/whoami` instead of `/_matrix/client/v3/account/whoami`, so it always failed and messages from such sessions were **sent to the homeserver unencrypted**. Their tokens are also no longer written to `pan.db` regardless of `UseKeyring`.
 - If pantalaimon cannot set up an encryption client for a valid token, sends and media uploads are refused with a 503 instead of being forwarded as plaintext. An attachment that fails to encrypt is refused instead of uploaded as-is. Concurrent first requests on a resumed session wait for its client instead of proceeding without one.
@@ -20,7 +34,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 - On the first start with `UseKeyring = True`, tokens already in `pan.db` move into the keyring. Switching `UseKeyring` off moves them back. **Downgrading** to 0.11.0 or earlier requires one start with `UseKeyring = False` first; see the README.
 - If the keyring is unavailable or does not answer within 10 seconds, the token is kept in `pan.db` with a warning, so login and startup never hang on a locked keyring.
-- Upgraded reqwest to 0.13 (rustls only; OpenSSL is no longer a dependency), zbus to 6, dirs to 7 and clap_mangen to 0.3.
+- Upgraded matrix-sdk-crypto and matrix-sdk-sqlite to 0.20, ruma to 0.18, axum to 0.8, reqwest to 0.13 (rustls only; OpenSSL is no longer a dependency), zbus to 6, dirs to 7 and clap_mangen to 0.3.
 
 ---
 
