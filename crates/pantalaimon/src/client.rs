@@ -222,6 +222,9 @@ pub struct PanClient {
     /// re-fetches (and queues) the window of a response the client read
     /// but didn't follow up on, like a one-shot background sync.
     client_response_keys: std::sync::Mutex<std::collections::VecDeque<(String, Vec<String>)>>,
+    /// Set while a fallback sync's post-sync tasks run (see
+    /// `spawn_fallback_post_sync_tasks`).
+    fallback_post_sync_running: AtomicBool,
     /// Consecutive client syncs whose to-device batch the OlmMachine
     /// rejected (see `CLIENT_RECEIVE_FAILURE_LIMIT`). Reset on success.
     client_receive_failures: std::sync::atomic::AtomicU32,
@@ -429,6 +432,7 @@ impl PanClient {
             seen_to_device: std::sync::Mutex::new(SeenToDevice::default()),
             to_device_lock: AsyncMutex::new(()),
             client_receive_failures: std::sync::atomic::AtomicU32::new(0),
+            fallback_post_sync_running: AtomicBool::new(false),
             client_response_keys: std::sync::Mutex::new(std::collections::VecDeque::new()),
             #[cfg(test)]
             fail_receive_sync_changes: AtomicBool::new(false),
@@ -646,6 +650,9 @@ impl PanClient {
         let mut query = vec![
             ("filter", FALLBACK_SYNC_FILTER.to_owned()),
             ("timeout", FALLBACK_SYNC_POLL_MS.to_string()),
+            // `/sync` defaults to `online`: without this, the user would
+            // show as online around the clock while no client is open.
+            ("set_presence", "offline".to_owned()),
         ];
         if let Some(since) = &since {
             query.push(("since", since.clone()));
@@ -679,7 +686,7 @@ impl PanClient {
     async fn process_fallback_sync(self: &Arc<Self>, sync: FallbackSync) -> Result<()> {
         let FallbackSync { mut body, since, next_batch } = sync;
         let outcome = self.process_sync_keyed(&mut body, true).await?;
-        self.clone().run_post_sync_tasks().await;
+        self.spawn_fallback_post_sync_tasks();
         if !outcome.received {
             // Keep the position: the next fallback sync (after the loop's
             // backoff) fetches the same batch again from the same `since`.
@@ -687,6 +694,30 @@ impl PanClient {
         }
         self.commit_sync_position(&since, &next_batch, true).await;
         Ok(())
+    }
+
+    /// Run the post-sync tasks for a fallback sync in their own task, like
+    /// the client path does. Awaiting them in the loop would let one stalled
+    /// upstream request (the shared HTTP client has no timeout) stop the
+    /// fallback for good, silently. At most one runs at a time: while one
+    /// is still going, later batches skip it, which loses nothing, because
+    /// a run flushes every outstanding request and verification step.
+    fn spawn_fallback_post_sync_tasks(self: &Arc<Self>) {
+        if self.fallback_post_sync_running.swap(true, Ordering::SeqCst) {
+            debug!(user_id = %self.user_id, "previous fallback post-sync tasks still running; skipping");
+            return;
+        }
+        struct Running(Arc<PanClient>);
+        impl Drop for Running {
+            fn drop(&mut self) {
+                self.0.fallback_post_sync_running.store(false, Ordering::SeqCst);
+            }
+        }
+        let running = Running(self.clone());
+        tokio::spawn(async move {
+            running.0.clone().run_post_sync_tasks().await;
+            drop(running);
+        });
     }
 
     /// Process a client `/sync` response and save its position. `Err` if

@@ -2505,3 +2505,57 @@ async fn test_failed_sync_does_not_cancel_resolve_of_new_token() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 }
+
+/// Fallback syncs don't mark the user online: they send
+/// `set_presence=offline` (`/sync` defaults to `online`).
+#[tokio::test]
+async fn test_fallback_sync_sets_presence_offline() {
+    let mock = MockServer::start().await;
+    mount_crypto_noise(&mock).await;
+    mount_sync_echo(&mock, Duration::from_millis(20)).await;
+    let (daemon, router, _dir) = make_daemon(&mock).await;
+    let _router = do_login(router, &mock).await;
+    daemon.pan_clients.get("@alice:localhost").unwrap().set_fallback_sync_idle(Duration::from_millis(10));
+    wait_for_fallback_syncs(&mock, 1).await;
+
+    let requests = mock.received_requests().await.unwrap_or_default();
+    let fallback: Vec<_> = requests
+        .iter()
+        .filter(|r| r.url.path() == "/_matrix/client/v3/sync" && r.url.query_pairs().any(|(k, _)| k == "filter"))
+        .collect();
+    assert!(!fallback.is_empty());
+    for r in fallback {
+        assert!(
+            r.url.query_pairs().any(|(k, v)| k == "set_presence" && v == "offline"),
+            "fallback sync without set_presence=offline: {}",
+            r.url
+        );
+    }
+}
+
+/// A stalled post-sync request (keys upload/query hanging upstream) doesn't
+/// stop the fallback loop: it keeps syncing.
+#[tokio::test]
+async fn test_fallback_keeps_syncing_while_post_sync_tasks_stall() {
+    let mock = MockServer::start().await;
+    for p in ["/_matrix/client/v3/keys/upload", "/_matrix/client/v3/keys/query"] {
+        Mock::given(method("POST"))
+            .and(path(p))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({})).set_delay(Duration::from_secs(60)))
+            .mount(&mock)
+            .await;
+    }
+    mount_sync_echo(&mock, Duration::from_millis(20)).await;
+    let (daemon, router, _dir) = make_daemon(&mock).await;
+    let _router = do_login(router, &mock).await;
+    daemon.pan_clients.get("@alice:localhost").unwrap().set_fallback_sync_idle(Duration::from_millis(10));
+
+    wait_for_fallback_syncs(&mock, 4).await;
+    let stalled = mock
+        .received_requests()
+        .await
+        .unwrap_or_default()
+        .iter()
+        .any(|r| r.url.path().starts_with("/_matrix/client/v3/keys/"));
+    assert!(stalled, "the test needs a post-sync request in flight");
+}
