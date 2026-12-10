@@ -2424,3 +2424,50 @@ async fn test_incremental_sync_with_new_token_is_forwarded_before_whoami_returns
     assert!(forwarded, "the sync went upstream while whoami was still pending");
     assert_eq!(in_flight.await.unwrap().unwrap().status(), 200);
 }
+
+/// An initial sync is passed through, but pantalaimon reads its to-device
+/// events: queued copies of events it carried are dropped, so the first
+/// incremental sync doesn't deliver them a second time.
+#[tokio::test]
+async fn test_initial_sync_acknowledges_queued_copies_of_its_events() {
+    let mock = MockServer::start().await;
+    mount_crypto_noise(&mock).await;
+    Mock::given(method("GET"))
+        .and(path("/_matrix/client/v3/sync"))
+        .respond_with(|req: &wiremock::Request| {
+            let is_fallback = req.url.query_pairs().any(|(k, _)| k == "filter");
+            let since = req.url.query_pairs().find(|(k, _)| k == "since").map(|(_, v)| v.into_owned());
+            let (events, next) = match (is_fallback, since.as_deref()) {
+                // The fallback takes E while the homeserver still holds it...
+                (true, None) => (vec![olm_to_device("both")], "f1".to_owned()),
+                // ...and the client's initial sync carries it too.
+                (false, None) => (vec![olm_to_device("both")], "I".to_owned()),
+                (_, Some(s)) => (vec![], format!("{s}_n")),
+            };
+            ResponseTemplate::new(200)
+                .set_body_json(json!({"next_batch": next, "to_device": {"events": events}}))
+                .set_delay(Duration::from_millis(20))
+        })
+        .mount(&mock)
+        .await;
+    let (daemon, router, _dir) = make_daemon(&mock).await;
+    let router = do_login(router, &mock).await;
+
+    let client = daemon.pan_clients.get("@alice:localhost").unwrap().clone();
+    client.set_fallback_sync_idle(Duration::from_millis(10));
+    // A second fallback request means the first batch was processed (queued).
+    wait_for_fallback_syncs(&mock, 2).await;
+
+    let initial = Request::builder()
+        .uri("/_matrix/client/v3/sync?timeout=0")
+        .header("Authorization", "Bearer syt_test_token")
+        .body(Body::empty())
+        .unwrap();
+    let body = body_json(router.clone().oneshot(initial).await.unwrap()).await;
+    assert_eq!(to_device_bodies(&body), ["both"]);
+    // note_initial_sync runs right after the response.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    let body = body_json(router.oneshot(client_sync("I")).await.unwrap()).await;
+    assert!(to_device_bodies(&body).is_empty(), "not delivered twice: {:?}", to_device_bodies(&body));
+}

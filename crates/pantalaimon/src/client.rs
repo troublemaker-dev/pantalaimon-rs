@@ -222,12 +222,6 @@ pub struct PanClient {
     /// re-fetches (and queues) the window of a response the client read
     /// but didn't follow up on, like a one-shot background sync.
     client_response_keys: std::sync::Mutex<std::collections::VecDeque<(String, Vec<String>)>>,
-    /// Keys of the to-device events of the last fallback batch processed.
-    /// Each fallback sync acknowledges the previous batch, so this is the
-    /// only queued batch the homeserver may still hold, and an initial
-    /// client sync then delivers it too (see
-    /// `drop_queued_last_fallback_batch`). In memory only.
-    last_fallback_batch: std::sync::Mutex<Vec<String>>,
     /// Consecutive client syncs whose to-device batch the OlmMachine
     /// rejected (see `CLIENT_RECEIVE_FAILURE_LIMIT`). Reset on success.
     client_receive_failures: std::sync::atomic::AtomicU32,
@@ -435,7 +429,6 @@ impl PanClient {
             seen_to_device: std::sync::Mutex::new(SeenToDevice::default()),
             to_device_lock: AsyncMutex::new(()),
             client_receive_failures: std::sync::atomic::AtomicU32::new(0),
-            last_fallback_batch: std::sync::Mutex::new(Vec::new()),
             client_response_keys: std::sync::Mutex::new(std::collections::VecDeque::new()),
             #[cfg(test)]
             fail_receive_sync_changes: AtomicBool::new(false),
@@ -685,11 +678,6 @@ impl PanClient {
     /// save the new position.
     async fn process_fallback_sync(self: &Arc<Self>, sync: FallbackSync) -> Result<()> {
         let FallbackSync { mut body, since, next_batch } = sync;
-        let batch_keys: Vec<String> = body
-            .pointer("/to_device/events")
-            .and_then(|v| v.as_array())
-            .map(|events| events.iter().filter_map(to_device_key).collect())
-            .unwrap_or_default();
         let outcome = self.process_sync_keyed(&mut body, true).await?;
         self.clone().run_post_sync_tasks().await;
         if !outcome.received {
@@ -697,7 +685,6 @@ impl PanClient {
             // backoff) fetches the same batch again from the same `since`.
             anyhow::bail!("OlmMachine did not take the to-device events; retrying this batch");
         }
-        *self.last_fallback_batch.lock().unwrap_or_else(|e| e.into_inner()) = batch_keys;
         self.commit_sync_position(&since, &next_batch, true).await;
         Ok(())
     }
@@ -813,6 +800,10 @@ impl PanClient {
             .and_then(|v| v.as_array())
             .map(|events| events.iter().filter_map(to_device_key).collect())
             .unwrap_or_default();
+        self.remember_client_response_keys(next_batch, keys);
+    }
+
+    fn remember_client_response_keys(&self, next_batch: &str, keys: Vec<String>) {
         let mut remembered = self.client_response_keys.lock().unwrap_or_else(|e| e.into_inner());
         remembered.retain(|(nb, _)| nb != next_batch);
         remembered.push_back((next_batch.to_owned(), keys));
@@ -821,13 +812,18 @@ impl PanClient {
         }
     }
 
-    /// After a successful initial client sync: drop the fallback's last
-    /// batch from the client queue. The initial sync carried every
-    /// to-device event the homeserver still holds, which includes that
-    /// batch (earlier batches were acknowledged by later fallback syncs and
-    /// can only reach the client through the queue).
-    pub async fn drop_queued_last_fallback_batch(&self) {
-        let keys = std::mem::take(&mut *self.last_fallback_batch.lock().unwrap_or_else(|e| e.into_inner()));
+    /// After a successful initial client sync, which pantalaimon passes
+    /// through without processing: `events` are its to-device events, which
+    /// the client now has. Drop queued copies of exactly those (the fallback
+    /// may have queued them while the homeserver still held them), and
+    /// remember them under the initial `next_batch`, so that if the fallback
+    /// queues them again before the client's next sync, that sync (with
+    /// `since` = `next_batch`) acknowledges them. Only keys the body
+    /// actually carried are dropped: nothing the homeserver already deleted
+    /// is lost.
+    pub async fn note_initial_sync(&self, next_batch: &str, events: &[Value]) {
+        let keys: Vec<String> = events.iter().filter_map(to_device_key).collect();
+        self.remember_client_response_keys(next_batch, keys.clone());
         if keys.is_empty() {
             return;
         }
@@ -839,6 +835,7 @@ impl PanClient {
         {
             warn!(user_id = %self.user_id, "cannot drop queued to-device events: {e}");
         }
+        self.save_position_locked().await;
     }
 
     /// Whether `stop_sync` was called.
@@ -3346,33 +3343,50 @@ mod fallback_sync_tests {
         assert_eq!(body["to_device"]["events"], json!([]), "already received before the restart");
     }
 
-    /// A successful initial sync carries every to-device event the
-    /// homeserver still holds, including the fallback's last batch: that
-    /// batch is dropped from the client queue. Earlier batches (acked by a
-    /// later fallback sync) stay queued.
+    /// An initial sync drops queued copies of exactly the to-device events
+    /// it carried (nothing else: the rest may exist only in the queue), and
+    /// remembers them, so the fallback re-queueing them before the client's
+    /// next sync doesn't deliver them twice.
     #[tokio::test]
-    async fn initial_sync_drops_only_last_fallback_batch_from_queue() {
+    async fn initial_sync_acknowledges_exactly_its_to_device_events() {
         let mock = MockServer::start().await;
         let dir = tempfile::TempDir::new().unwrap();
         let client = make_client(&mock, dir.path()).await;
-        let batch = |since: &str, next: &str, body: &str| FallbackSync {
-            body: json!({"next_batch": next, "to_device": {"events": [olm_event(body)]}}),
-            since: Some(since.to_owned()),
-            next_batch: next.to_owned(),
+        let queue = |events: Vec<Value>| {
+            let client = client.clone();
+            async move {
+                client
+                    .store
+                    .queue_client_to_device(
+                        "test",
+                        "@alice:localhost",
+                        "DEVICE1",
+                        events.into_iter().map(|e| (to_device_key(&e), e)).collect(),
+                        CLIENT_TO_DEVICE_QUEUE_CAP,
+                        || true,
+                    )
+                    .await
+                    .unwrap();
+            }
         };
-        client.record_sync_token("s0");
-        client.process_fallback_sync(batch("s0", "f1", "acked")).await.unwrap();
-        client.process_fallback_sync(batch("f1", "f2", "held")).await.unwrap();
-        assert_eq!(queued(&client).await, 2);
+        // The fallback queued "carried" (still upstream) and "only_queued"
+        // (already deleted upstream).
+        queue(vec![olm_event("carried"), olm_event("only_queued")]).await;
 
-        client.drop_queued_last_fallback_batch().await;
-        let left = client
-            .store
-            .ack_and_take_client_to_device("test", "@alice:localhost", "DEVICE1", None, &[], "peek")
-            .await
-            .unwrap();
-        assert_eq!(left.len(), 1);
-        assert_eq!(left[0].1["content"]["ciphertext"]["c"]["body"], "acked");
+        client.note_initial_sync("I", &[olm_event("carried")]).await;
+        // The fallback, idle after the initial sync, takes "carried" again.
+        queue(vec![olm_event("carried")]).await;
+
+        let body = json!({"next_batch": "J", "to_device": {"events": []}});
+        let (body, result) = client.process_client_sync(Some("I".to_owned()), body).await.unwrap();
+        result.unwrap();
+        let bodies: Vec<&str> = body["to_device"]["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["content"]["ciphertext"]["c"]["body"].as_str().unwrap())
+            .collect();
+        assert_eq!(bodies, ["only_queued"], "the carried event is not delivered again; the other is kept");
     }
 
     /// A stopped loop (client removed or replaced) doesn't write its
