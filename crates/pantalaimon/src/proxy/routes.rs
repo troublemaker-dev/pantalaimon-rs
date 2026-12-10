@@ -513,15 +513,16 @@ pub async fn sync(
     let resp_bytes = upstream_resp.bytes().await?;
     debug!(elapsed_ms = t0.elapsed().as_millis(), body_bytes = resp_bytes.len(), "homeserver sync response received");
 
-    // As before this sync was guarded, resolve the client only for a
-    // successful response: a client retrying with a dead token doesn't
-    // cost a whoami per attempt (an early resolve still running is
-    // stopped).
+    // As before this sync was guarded, use the client only for a
+    // successful response. An early resolve still running is left to
+    // finish (its handle is dropped, detaching it), never aborted:
+    // `resolve_client` registers clients, switches tokens and saves
+    // sessions across await points, and cutting it off there leaves a
+    // served client without its saved session. Its guard is released when
+    // it ends.
     let mut _early_guard = None;
     let client = if !status.is_success() {
-        if let Some(task) = &early_resolve {
-            task.abort();
-        }
+        drop(early_resolve);
         None
     } else if let Some(task) = early_resolve {
         match task.await {

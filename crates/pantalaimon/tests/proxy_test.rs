@@ -2471,3 +2471,37 @@ async fn test_initial_sync_acknowledges_queued_copies_of_its_events() {
     let body = body_json(router.oneshot(client_sync("I")).await.unwrap()).await;
     assert!(to_device_bodies(&body).is_empty(), "not delivered twice: {:?}", to_device_bodies(&body));
 }
+
+/// A failed upstream sync doesn't cut off the resolve of a token that is
+/// not bound yet: it runs to the end, so a resumed session still gets its
+/// client registered and its session saved.
+#[tokio::test]
+async fn test_failed_sync_does_not_cancel_resolve_of_new_token() {
+    let mock = MockServer::start().await;
+    mount_crypto_noise(&mock).await;
+    Mock::given(method("GET"))
+        .and(path("/_matrix/client/v3/sync"))
+        .respond_with(ResponseTemplate::new(500).set_body_json(json!({"errcode": "M_UNKNOWN"})))
+        .mount(&mock)
+        .await;
+    mount_whoami_for(&mock, "syt_resumed", whoami_device("DEVICE1").set_delay(Duration::from_millis(300))).await;
+    let (daemon, router, _dir) = make_daemon(&mock).await;
+
+    let req = Request::builder()
+        .uri("/_matrix/client/v3/sync?since=c1&timeout=0")
+        .header("Authorization", "Bearer syt_resumed")
+        .body(Body::empty())
+        .unwrap();
+    let resp = router.oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), 500, "the upstream error comes back before whoami does");
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let saved = daemon.store.load_session_tokens("test").await.unwrap();
+        if daemon.pan_clients.contains_key("@alice:localhost") && saved.len() == 1 {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "resolve was cut off: client or session missing");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
