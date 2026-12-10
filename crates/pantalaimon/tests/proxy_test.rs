@@ -2003,7 +2003,7 @@ async fn test_fallback_sync_runs_when_no_client_syncs() {
 
     let saved =
         daemon.store.load_fallback_sync_token("test", "@alice:localhost", "DEVICE1").await.unwrap();
-    assert!(saved.is_some_and(|t| t.starts_with("fb")), "position is persisted");
+    assert!(saved.is_some_and(|(t, _)| t.starts_with("fb")), "position is persisted");
 
     // Purging the session (logout, stale replacement) forgets the position,
     // so another device of the same user never starts from it.
@@ -2062,4 +2062,83 @@ async fn test_fallback_sync_stops_when_client_removed() {
     let after_stop = fallback_syncs(&mock).await.len();
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(fallback_syncs(&mock).await.len(), after_stop, "no fallback syncs after removal");
+}
+
+fn olm_to_device(body: &str) -> Value {
+    json!({
+        "sender": "@bob:localhost",
+        "type": "m.room.encrypted",
+        "content": {
+            "algorithm": "m.olm.v1.curve25519-aes-sha2",
+            "sender_key": "bobcurve",
+            "ciphertext": {"alicecurve": {"type": 1, "body": body}}
+        }
+    })
+}
+
+/// The homeserver keeps the fallback's last batch until a sync sends a
+/// `since` past it, so a client resuming from an older `since` gets those
+/// to-device events again. pantalaimon feeds each to the OlmMachine once:
+/// the replayed one is dropped, a new one in the same response is kept.
+#[tokio::test]
+async fn test_client_sync_drops_to_device_events_fallback_processed() {
+    let mock = MockServer::start().await;
+    mount_crypto_noise(&mock).await;
+    Mock::given(method("GET"))
+        .and(path("/_matrix/client/v3/sync"))
+        .respond_with(|req: &wiremock::Request| {
+            let is_fallback = req.url.query_pairs().any(|(k, _)| k == "filter");
+            let events = if is_fallback {
+                vec![olm_to_device("replayed")]
+            } else {
+                vec![olm_to_device("replayed"), olm_to_device("new")]
+            };
+            ResponseTemplate::new(200)
+                .set_body_json(json!({"next_batch": "n", "to_device": {"events": events}}))
+                .set_delay(Duration::from_millis(30))
+        })
+        .mount(&mock)
+        .await;
+    let (daemon, router, _dir) = make_daemon(&mock).await;
+    let router = do_login(router, &mock).await;
+
+    let client = daemon.pan_clients.get("@alice:localhost").unwrap().clone();
+    client.set_fallback_sync_idle(Duration::from_millis(10));
+    // A second fallback request means the first one was processed.
+    wait_for_fallback_syncs(&mock, 2).await;
+
+    let resp = router.oneshot(client_sync("c0")).await.unwrap();
+    assert_eq!(resp.status(), 200);
+    let body = body_json(resp).await;
+    let events = body["to_device"]["events"].as_array().unwrap();
+    assert_eq!(events.len(), 1, "only the event not yet processed is kept: {events:?}");
+    assert_eq!(events[0]["content"]["ciphertext"]["alicecurve"]["body"], "new");
+}
+
+/// An initial client sync (no `since`) also keeps the fallback sync off;
+/// on big accounts it can take longer than the idle time.
+#[tokio::test]
+async fn test_fallback_sync_pauses_for_initial_client_sync() {
+    let mock = MockServer::start().await;
+    mount_crypto_noise(&mock).await;
+    mount_sync_echo(&mock, Duration::from_millis(400)).await;
+    let (daemon, router, _dir) = make_daemon(&mock).await;
+    let router = do_login(router, &mock).await;
+
+    let initial = Request::builder()
+        .uri("/_matrix/client/v3/sync?timeout=0")
+        .header("Authorization", "Bearer syt_test_token")
+        .body(Body::empty())
+        .unwrap();
+    let in_flight = tokio::spawn(router.oneshot(initial));
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let client = daemon.pan_clients.get("@alice:localhost").unwrap().clone();
+    client.set_fallback_sync_idle(Duration::from_millis(50));
+
+    let resp = in_flight.await.unwrap().unwrap();
+    assert_eq!(resp.status(), 200);
+    assert!(
+        fallback_syncs(&mock).await.is_empty(),
+        "no fallback sync while an initial client sync is in flight"
+    );
 }

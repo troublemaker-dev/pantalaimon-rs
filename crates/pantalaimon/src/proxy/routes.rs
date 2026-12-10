@@ -396,6 +396,13 @@ pub async fn sync(
         .map(|q| !q.split('&').any(|kv| kv.starts_with("since=")))
         .unwrap_or(true);
 
+    // While a client sync (initial or not) is in flight, pantalaimon's own
+    // fallback sync stays off (see `PanClient::fallback_sync_loop`).
+    let _sync_guard = token
+        .as_deref()
+        .and_then(|t| daemon.registered_client(t))
+        .map(|c| c.client_sync_guard());
+
     if is_initial_sync {
         debug!("initial sync — proxy-passing without processing");
         // Trigger PanClient creation in the background while the homeserver
@@ -408,13 +415,6 @@ pub async fn sync(
         }
         return daemon.forward_request(req).await;
     }
-
-    // While this sync is in flight, pantalaimon's own fallback sync stays
-    // off (see `PanClient::fallback_sync_loop`).
-    let _sync_guard = token
-        .as_deref()
-        .and_then(|t| daemon.registered_client(t))
-        .map(|c| c.client_sync_guard());
 
     // Forward the sync request to the homeserver.
     let (parts, body) = req.into_parts();

@@ -205,6 +205,61 @@ pub struct PanClient {
     client_sync_started: Notify,
     /// Set to `true` to stop the fallback loop for good.
     stop_tx: watch::Sender<bool>,
+    /// To-device events already fed to the OlmMachine (see `SeenToDevice`).
+    seen_to_device: std::sync::Mutex<SeenToDevice>,
+}
+
+/// How many processed to-device events [`SeenToDevice`] remembers. A sync
+/// batch carries at most 100 on Synapse; only the last unacknowledged batch
+/// can be delivered again, so this is ample.
+const SEEN_TO_DEVICE_CAP: usize = 1024;
+
+/// Recently processed to-device events, by [`to_device_key`].
+///
+/// The fallback sync and client syncs each use their own `since`, and the
+/// homeserver deletes a to-device message only once a later request sends a
+/// `since` past it. So the last batch one side processed is delivered again
+/// to the other: a client resuming from its older `since` after the
+/// fallback ran, or a client sync that starts after a fallback fetch came
+/// back. Feeding those to the OlmMachine twice would make replayed Olm
+/// messages fail to decrypt (which can mark the session wedged) and emit a
+/// second `SasInvite`; `process_sync` drops them instead.
+#[derive(Default)]
+struct SeenToDevice {
+    order: std::collections::VecDeque<String>,
+    set: std::collections::HashSet<String>,
+}
+
+impl SeenToDevice {
+    /// Record `key`; `false` if it was already there.
+    fn insert(&mut self, key: String) -> bool {
+        if !self.set.insert(key.clone()) {
+            return false;
+        }
+        self.order.push_back(key);
+        while self.order.len() > SEEN_TO_DEVICE_CAP {
+            if let Some(old) = self.order.pop_front() {
+                self.set.remove(&old);
+            }
+        }
+        true
+    }
+}
+
+/// Identity of a to-device event across deliveries: SHA-256 of its sender,
+/// type and content. Olm ciphertexts and verification transaction IDs make
+/// distinct events differ; a resend of identical content is a duplicate.
+fn to_device_key(event: &Value) -> Option<String> {
+    use sha2::Digest;
+    let sender = event.get("sender")?.as_str()?;
+    let event_type = event.get("type")?.as_str()?;
+    let content = serde_json::to_string(event.get("content")?).ok()?;
+    let mut hasher = sha2::Sha256::new();
+    for part in [sender, event_type, content.as_str()] {
+        hasher.update(part.as_bytes());
+        hasher.update([0u8]);
+    }
+    Some(hasher.finalize().iter().map(|b| format!("{b:02x}")).collect())
 }
 
 /// One fetched fallback `/sync` response.
@@ -306,6 +361,7 @@ impl PanClient {
             fallback_wake: Notify::new(),
             client_sync_started: Notify::new(),
             stop_tx: watch::Sender::new(false),
+            seen_to_device: std::sync::Mutex::new(SeenToDevice::default()),
         })
     }
 
@@ -349,10 +405,19 @@ impl PanClient {
             .load_fallback_sync_token(&self.server_conf.name, &self.user_id, &self.device_id)
             .await
         {
-            Ok(Some(token)) => {
-                let mut current = self.sync_token.lock().unwrap_or_else(|e| e.into_inner());
-                if current.is_none() {
-                    *current = Some(token);
+            Ok(Some((token, seen))) => {
+                {
+                    let mut current = self.sync_token.lock().unwrap_or_else(|e| e.into_inner());
+                    if current.is_none() {
+                        *current = Some(token);
+                    }
+                }
+                // The last fallback batch before a restart is still on the
+                // homeserver; a client resuming from an older `since` gets
+                // it again.
+                let mut seen_set = self.seen_to_device.lock().unwrap_or_else(|e| e.into_inner());
+                for key in seen {
+                    seen_set.insert(key);
                 }
             }
             Ok(None) => {}
@@ -532,7 +597,7 @@ impl PanClient {
     /// save the new position.
     async fn process_fallback_sync(self: &Arc<Self>, sync: FallbackSync) -> Result<()> {
         let FallbackSync { mut body, since, next_batch } = sync;
-        self.process_sync(&mut body).await?;
+        let to_device_keys = self.process_sync_keyed(&mut body).await?;
         self.clone().run_post_sync_tasks().await;
 
         // Advance only if no client sync recorded a newer position while
@@ -546,6 +611,11 @@ impl PanClient {
             }
             current.clone()
         };
+        // The keys of this batch are saved with the position: the batch
+        // stays on the homeserver until a sync sends a `since` past it, so
+        // after a restart a client resuming from an older `since` gets it
+        // again, and the restored keys drop it.
+        //
         // A stopped loop belongs to a removed or replaced client; don't
         // write its position back after the session was purged.
         if *self.stop_tx.borrow() {
@@ -554,7 +624,13 @@ impl PanClient {
         if let Some(position) = position {
             if let Err(e) = self
                 .store
-                .save_fallback_sync_token(&self.server_conf.name, &self.user_id, &self.device_id, &position)
+                .save_fallback_sync_token(
+                    &self.server_conf.name,
+                    &self.user_id,
+                    &self.device_id,
+                    &position,
+                    &to_device_keys,
+                )
                 .await
             {
                 warn!(user_id = %self.user_id, "cannot save sync token: {e}");
@@ -577,7 +653,44 @@ impl PanClient {
     /// 4. Decrypts `m.room.encrypted` timeline events, replacing them with
     ///    their cleartext equivalents in the JSON.
     pub async fn process_sync(&self, body: &mut Value) -> Result<()> {
+        self.process_sync_keyed(body).await.map(|_| ())
+    }
+
+    /// Drop to-device events already processed from `body`, and record the
+    /// rest as processed. Returns the keys of the events kept.
+    fn dedupe_to_device(&self, body: &mut Value) -> Vec<String> {
+        let Some(events) = body.pointer_mut("/to_device/events").and_then(|v| v.as_array_mut()) else {
+            return Vec::new();
+        };
+        let mut kept_keys = Vec::new();
+        let mut seen = self.seen_to_device.lock().unwrap_or_else(|e| e.into_inner());
+        events.retain(|event| match to_device_key(event) {
+            Some(key) => {
+                if seen.insert(key.clone()) {
+                    kept_keys.push(key);
+                    true
+                } else {
+                    debug!(
+                        event_type = event.get("type").and_then(|t| t.as_str()).unwrap_or(""),
+                        "dropping to-device event already processed"
+                    );
+                    false
+                }
+            }
+            None => true,
+        });
+        kept_keys
+    }
+
+    /// `process_sync`, returning the keys of the to-device events it fed to
+    /// the OlmMachine (see `dedupe_to_device`).
+    async fn process_sync_keyed(&self, body: &mut Value) -> Result<Vec<String>> {
         let t0 = std::time::Instant::now();
+        // Step 0 — drop to-device events another sync already processed.
+        // Checked and recorded in one step, so two concurrent syncs with the
+        // same events feed each one once.
+        let to_device_keys = self.dedupe_to_device(body);
+
         // Step 1 — collect crypto inputs from the sync response
         let to_device_events: Vec<Raw<AnyToDeviceEvent>> = body
             .pointer("/to_device/events")
@@ -719,7 +832,7 @@ impl PanClient {
         // deferred to run_post_sync_tasks.
 
         debug!(elapsed_ms = t0.elapsed().as_millis(), "process_sync total");
-        Ok(())
+        Ok(to_device_keys)
     }
 
     /// Decrypt a paginated-history event (same logic as sync timeline decryption).
@@ -2520,7 +2633,12 @@ mod fallback_sync_tests {
     }
 
     async fn saved(client: &PanClient) -> Option<String> {
-        client.store.load_fallback_sync_token("test", "@alice:localhost", "DEVICE1").await.unwrap()
+        client
+            .store
+            .load_fallback_sync_token("test", "@alice:localhost", "DEVICE1")
+            .await
+            .unwrap()
+            .map(|(token, _)| token)
     }
 
     fn current(client: &PanClient) -> Option<String> {
@@ -2555,6 +2673,35 @@ mod fallback_sync_tests {
 
         assert_eq!(current(&client).as_deref(), Some("c2"));
         assert_eq!(saved(&client).await.as_deref(), Some("c2"), "the newer position is persisted");
+    }
+
+    /// After a restart, the keys saved with the last fallback batch still
+    /// drop that batch's to-device events when a client sync replays them.
+    #[tokio::test]
+    async fn restored_batch_keys_drop_replayed_to_device_events() {
+        let mock = MockServer::start().await;
+        let dir = tempfile::TempDir::new().unwrap();
+        let client = make_client(&mock, dir.path()).await;
+        let event = json!({
+            "sender": "@bob:localhost",
+            "type": "m.room.encrypted",
+            "content": {"algorithm": "m.olm.v1.curve25519-aes-sha2", "sender_key": "k",
+                        "ciphertext": {"c": {"type": 1, "body": "b"}}}
+        });
+        let key = to_device_key(&event).unwrap();
+        client
+            .store
+            .save_fallback_sync_token("test", "@alice:localhost", "DEVICE1", "fb1", &[key])
+            .await
+            .unwrap();
+
+        client.clone().start_sync().await;
+        client.stop_sync();
+        assert_eq!(current(&client).as_deref(), Some("fb1"));
+
+        let mut body = json!({"next_batch": "c2", "to_device": {"events": [event]}});
+        client.process_sync(&mut body).await.unwrap();
+        assert_eq!(body["to_device"]["events"], json!([]), "replayed event dropped");
     }
 
     /// A stopped loop (client removed or replaced) doesn't write its
