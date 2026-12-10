@@ -399,11 +399,11 @@ pub async fn sync(
     // While a client sync is in flight, pantalaimon's own fallback sync
     // stays off (see `PanClient::fallback_sync_loop`).
     if is_initial_sync {
-        // Not processed, so the already-registered client is enough here.
-        let _sync_guard = token
-            .as_deref()
-            .and_then(|t| daemon.registered_client(t))
-            .map(|c| c.client_sync_guard());
+        let registered = token.as_deref().and_then(|t| daemon.registered_client(t));
+        let _sync_guard = registered.as_ref().map(|c| c.client_sync_guard());
+        // Dropped when this request ends (or is cancelled): releases the
+        // guard the background task below takes on a client it creates.
+        let (_request_done, request_done_rx) = tokio::sync::oneshot::channel::<()>();
         debug!("initial sync — proxy-passing without processing");
         // Trigger PanClient creation in the background while the homeserver
         // is generating the (potentially slow) full-state response.  Without
@@ -411,7 +411,19 @@ pub async fn sync(
         // and panctl commands fail with "no PanClient for user".
         if let Some(tok) = token {
             let d = daemon.clone();
-            tokio::spawn(async move { d.resolve_client(&tok).await });
+            let already_guarded = registered.is_some();
+            tokio::spawn(async move {
+                let client = d.resolve_client(&tok).await;
+                // A token not bound yet (a resumed session, a refreshed
+                // token): its client is created now, and its fallback idle
+                // timer starts at creation. Hold the guard on it until this
+                // initial sync ends, or a long one would let the fallback
+                // take (and acknowledge) the to-device events it carries.
+                if !already_guarded {
+                    let _guard = client.map(|c| c.client_sync_guard());
+                    let _ = request_done_rx.await;
+                }
+            });
         }
         return daemon.forward_request(req).await;
     }

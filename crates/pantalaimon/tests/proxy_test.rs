@@ -2357,3 +2357,40 @@ async fn test_purge_session_stops_served_client_of_that_device() {
     daemon.purge_session("@alice:localhost", "DEVICE1", false).await;
     assert!(client.is_sync_stopped());
 }
+
+/// An initial sync with a token pantalaimon hasn't bound yet (a resumed
+/// session) creates the client in the background; that client's fallback
+/// stays off until the initial sync ends, then starts.
+#[tokio::test]
+async fn test_fallback_sync_pauses_for_initial_sync_that_creates_client() {
+    let mock = MockServer::start().await;
+    mount_crypto_noise(&mock).await;
+    mount_sync_echo(&mock, Duration::from_millis(500)).await;
+    mount_whoami_for(&mock, "syt_resumed", whoami_device("DEVICE1")).await;
+    let (daemon, router, _dir) = make_daemon(&mock).await;
+
+    let initial = Request::builder()
+        .uri("/_matrix/client/v3/sync?timeout=0")
+        .header("Authorization", "Bearer syt_resumed")
+        .body(Body::empty())
+        .unwrap();
+    let in_flight = tokio::spawn(router.oneshot(initial));
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let client = loop {
+        if let Some(c) = daemon.pan_clients.get("@alice:localhost") {
+            break c.clone();
+        }
+        assert!(tokio::time::Instant::now() < deadline, "client not auto-created");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+    client.set_fallback_sync_idle(Duration::from_millis(20));
+
+    let resp = in_flight.await.unwrap().unwrap();
+    assert_eq!(resp.status(), 200);
+    assert!(
+        fallback_syncs(&mock).await.is_empty(),
+        "no fallback sync while the initial sync that created the client is in flight"
+    );
+    wait_for_fallback_syncs(&mock, 1).await;
+}
