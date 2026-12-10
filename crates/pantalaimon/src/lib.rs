@@ -3,6 +3,7 @@
 // The binary (`main.rs`) declares its own module tree independently.
 pub mod client;
 pub mod config;
+pub mod dbus;
 pub mod error;
 pub mod messages;
 pub mod proxy;
