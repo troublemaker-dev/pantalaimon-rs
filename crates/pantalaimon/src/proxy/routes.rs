@@ -401,9 +401,10 @@ pub async fn sync(
     if is_initial_sync {
         let registered = token.as_deref().and_then(|t| daemon.registered_client(t));
         let _sync_guard = registered.as_ref().map(|c| c.client_sync_guard());
-        // Dropped when this request ends (or is cancelled): releases the
-        // guard the background task below takes on a client it creates.
-        let (_request_done, request_done_rx) = tokio::sync::oneshot::channel::<()>();
+        // Sent (or dropped) when this request ends: releases the guard the
+        // background task below takes on a client it creates, and tells it
+        // whether the initial sync succeeded.
+        let (request_done, request_done_rx) = tokio::sync::oneshot::channel::<bool>();
         debug!("initial sync — proxy-passing without processing");
         // Trigger PanClient creation in the background while the homeserver
         // is generating the (potentially slow) full-state response.  Without
@@ -419,30 +420,50 @@ pub async fn sync(
                 // timer starts at creation. Hold the guard on it until this
                 // initial sync ends, or a long one would let the fallback
                 // take (and acknowledge) the to-device events it carries.
-                if !already_guarded {
-                    let _guard = client.map(|c| c.client_sync_guard());
-                    let _ = request_done_rx.await;
+                let _guard = client.as_ref().filter(|_| !already_guarded).map(|c| c.client_sync_guard());
+                // A successful initial sync carried every to-device event
+                // the homeserver still holds, including the fallback's last
+                // batch; drop that batch from the client queue so the first
+                // incremental sync doesn't deliver it again.
+                if let (Ok(true), Some(client)) = (request_done_rx.await, &client) {
+                    client.drop_queued_last_fallback_batch().await;
                 }
             });
         }
-        return daemon.forward_request(req).await;
+        let resp = daemon.forward_request(req).await;
+        let _ = request_done.send(resp.as_ref().is_ok_and(|r| r.status().is_success()));
+        return resp;
     }
 
-    // Resolve the client before forwarding, not after: a token not bound
-    // yet (the first sync after a token refresh) must hold the guard for
-    // the whole long-poll too. Otherwise the fallback could run alongside
-    // it, and this sync's `next_batch` could be older than the fallback's.
-    let client = match &token {
-        Some(tok) => daemon.resolve_client(tok).await,
-        None => None,
-    };
-    let _sync_guard = client.as_ref().map(|c| c.client_sync_guard());
     let since = url::form_urlencoded::parse(req.uri().query().unwrap_or("").as_bytes())
         .find(|(k, _)| k == "since")
         .map(|(_, v)| v.into_owned());
-    if let (Some(client), Some(since)) = (&client, &since) {
+    // A registered token takes the guard and records its `since` at once,
+    // without any homeserver call.
+    let registered = token.as_deref().and_then(|t| daemon.registered_client(t));
+    let _sync_guard = registered.as_ref().map(|c| c.client_sync_guard());
+    if let (Some(client), Some(since)) = (&registered, &since) {
         client.record_client_since(since).await;
     }
+    // A token not bound yet (the first sync after a token refresh) must
+    // hold the guard for its long-poll too, or the fallback could run
+    // alongside it. Resolving it can take a whoami round trip, so do it
+    // alongside the forward rather than before it; the guard is taken as
+    // soon as the client is known.
+    let early_resolve = match (&registered, &token) {
+        (None, Some(tok)) => {
+            let (d, tok, since) = (daemon.clone(), tok.clone(), since.clone());
+            Some(tokio::spawn(async move {
+                let client = d.resolve_client(&tok).await?;
+                let guard = client.client_sync_guard();
+                if let Some(since) = &since {
+                    client.record_client_since(since).await;
+                }
+                Some((client, guard))
+            }))
+        }
+        _ => None,
+    };
 
     // Forward the sync request to the homeserver.
     let (parts, body) = req.into_parts();
@@ -468,6 +489,31 @@ pub async fn sync(
     let resp_headers = upstream_resp.headers().clone();
     let resp_bytes = upstream_resp.bytes().await?;
     debug!(elapsed_ms = t0.elapsed().as_millis(), body_bytes = resp_bytes.len(), "homeserver sync response received");
+
+    // As before this sync was guarded, resolve the client only for a
+    // successful response: a client retrying with a dead token doesn't
+    // cost a whoami per attempt (an early resolve still running is
+    // stopped).
+    let mut _early_guard = None;
+    let client = if !status.is_success() {
+        if let Some(task) = &early_resolve {
+            task.abort();
+        }
+        None
+    } else if let Some(task) = early_resolve {
+        match task.await {
+            Ok(Some((client, guard))) => {
+                _early_guard = Some(guard);
+                Some(client)
+            }
+            _ => None,
+        }
+    } else {
+        match &token {
+            Some(tok) => daemon.resolve_client(tok).await,
+            None => None,
+        }
+    };
 
     if status.is_success() {
         {

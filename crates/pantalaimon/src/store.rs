@@ -682,6 +682,33 @@ impl PanStore {
         .context("spawn_blocking panicked")?
     }
 
+    /// Drop queued client to-device events with these keys.
+    pub async fn drop_queued_client_to_device(
+        &self,
+        server: &str,
+        user_id: &str,
+        device_id: &str,
+        keys: Vec<String>,
+    ) -> Result<()> {
+        let conn = self.conn.clone();
+        let ids = [server, user_id, device_id].map(str::to_owned);
+        spawn_blocking(move || -> Result<()> {
+            let mut db = conn.lock().unwrap();
+            let tx = db.transaction()?;
+            for key in &keys {
+                tx.execute(
+                    "DELETE FROM clienttodevicequeue
+                     WHERE server = ?1 AND user_id = ?2 AND device_id = ?3 AND event_key = ?4",
+                    params![ids[0], ids[1], ids[2], key],
+                )?;
+            }
+            tx.commit()?;
+            Ok(())
+        })
+        .await
+        .context("spawn_blocking panicked")?
+    }
+
     /// Forget the sync position of one device and its queued client
     /// to-device events.
     pub async fn delete_sync_position(

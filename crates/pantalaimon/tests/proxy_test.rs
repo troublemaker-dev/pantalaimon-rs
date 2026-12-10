@@ -2394,3 +2394,33 @@ async fn test_fallback_sync_pauses_for_initial_sync_that_creates_client() {
     );
     wait_for_fallback_syncs(&mock, 1).await;
 }
+
+/// Resolving a token pantalaimon hasn't bound yet (a whoami round trip)
+/// runs alongside the forward: a slow whoami doesn't delay the sync
+/// request reaching the homeserver.
+#[tokio::test]
+async fn test_incremental_sync_with_new_token_is_forwarded_before_whoami_returns() {
+    let mock = MockServer::start().await;
+    mount_crypto_noise(&mock).await;
+    mount_sync_echo(&mock, Duration::from_millis(10)).await;
+    mount_whoami_for(&mock, "syt_refreshed", whoami_device("DEVICE1").set_delay(Duration::from_secs(1))).await;
+    mount_whoami_for(&mock, "syt_test_token", whoami_device("DEVICE1")).await;
+    let (_daemon, router, _dir) = make_daemon(&mock).await;
+    let router = do_login(router, &mock).await;
+
+    let req = Request::builder()
+        .uri("/_matrix/client/v3/sync?since=c1&timeout=0")
+        .header("Authorization", "Bearer syt_refreshed")
+        .body(Body::empty())
+        .unwrap();
+    let in_flight = tokio::spawn(router.oneshot(req));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let forwarded = mock
+        .received_requests()
+        .await
+        .unwrap_or_default()
+        .iter()
+        .any(|r| r.url.path() == "/_matrix/client/v3/sync" && r.url.query_pairs().all(|(k, _)| k != "filter"));
+    assert!(forwarded, "the sync went upstream while whoami was still pending");
+    assert_eq!(in_flight.await.unwrap().unwrap().status(), 200);
+}

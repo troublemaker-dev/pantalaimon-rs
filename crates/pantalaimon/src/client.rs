@@ -222,6 +222,12 @@ pub struct PanClient {
     /// re-fetches (and queues) the window of a response the client read
     /// but didn't follow up on, like a one-shot background sync.
     client_response_keys: std::sync::Mutex<std::collections::VecDeque<(String, Vec<String>)>>,
+    /// Keys of the to-device events of the last fallback batch processed.
+    /// Each fallback sync acknowledges the previous batch, so this is the
+    /// only queued batch the homeserver may still hold, and an initial
+    /// client sync then delivers it too (see
+    /// `drop_queued_last_fallback_batch`). In memory only.
+    last_fallback_batch: std::sync::Mutex<Vec<String>>,
     /// Consecutive client syncs whose to-device batch the OlmMachine
     /// rejected (see `CLIENT_RECEIVE_FAILURE_LIMIT`). Reset on success.
     client_receive_failures: std::sync::atomic::AtomicU32,
@@ -429,6 +435,7 @@ impl PanClient {
             seen_to_device: std::sync::Mutex::new(SeenToDevice::default()),
             to_device_lock: AsyncMutex::new(()),
             client_receive_failures: std::sync::atomic::AtomicU32::new(0),
+            last_fallback_batch: std::sync::Mutex::new(Vec::new()),
             client_response_keys: std::sync::Mutex::new(std::collections::VecDeque::new()),
             #[cfg(test)]
             fail_receive_sync_changes: AtomicBool::new(false),
@@ -571,7 +578,7 @@ impl PanClient {
     /// once after [`kick_fallback_sync`](Self::kick_fallback_sync). A client
     /// sync that starts aborts the fallback sync in flight. The fallback
     /// sync uses a filter without room data and its own position
-    /// (`sync_token`, persisted in `pansynctokens`); its `next_batch` is
+    /// (`sync_token`, persisted in `syncpositions`); its `next_batch` is
     /// never given to a client.
     async fn fallback_sync_loop(self: Arc<Self>, mut stop: watch::Receiver<bool>) {
         let mut backoff = FALLBACK_SYNC_MIN_BACKOFF;
@@ -678,6 +685,11 @@ impl PanClient {
     /// save the new position.
     async fn process_fallback_sync(self: &Arc<Self>, sync: FallbackSync) -> Result<()> {
         let FallbackSync { mut body, since, next_batch } = sync;
+        let batch_keys: Vec<String> = body
+            .pointer("/to_device/events")
+            .and_then(|v| v.as_array())
+            .map(|events| events.iter().filter_map(to_device_key).collect())
+            .unwrap_or_default();
         let outcome = self.process_sync_keyed(&mut body, true).await?;
         self.clone().run_post_sync_tasks().await;
         if !outcome.received {
@@ -685,6 +697,7 @@ impl PanClient {
             // backoff) fetches the same batch again from the same `since`.
             anyhow::bail!("OlmMachine did not take the to-device events; retrying this batch");
         }
+        *self.last_fallback_batch.lock().unwrap_or_else(|e| e.into_inner()) = batch_keys;
         self.commit_sync_position(&since, &next_batch, true).await;
         Ok(())
     }
@@ -805,6 +818,26 @@ impl PanClient {
         remembered.push_back((next_batch.to_owned(), keys));
         while remembered.len() > CLIENT_RESPONSE_KEYS_KEPT {
             remembered.pop_front();
+        }
+    }
+
+    /// After a successful initial client sync: drop the fallback's last
+    /// batch from the client queue. The initial sync carried every
+    /// to-device event the homeserver still holds, which includes that
+    /// batch (earlier batches were acknowledged by later fallback syncs and
+    /// can only reach the client through the queue).
+    pub async fn drop_queued_last_fallback_batch(&self) {
+        let keys = std::mem::take(&mut *self.last_fallback_batch.lock().unwrap_or_else(|e| e.into_inner()));
+        if keys.is_empty() {
+            return;
+        }
+        let _guard = self.to_device_lock.lock().await;
+        if let Err(e) = self
+            .store
+            .drop_queued_client_to_device(&self.server_conf.name, &self.user_id, &self.device_id, keys)
+            .await
+        {
+            warn!(user_id = %self.user_id, "cannot drop queued to-device events: {e}");
         }
     }
 
@@ -3311,6 +3344,35 @@ mod fallback_sync_tests {
         let (body, result) = client.process_client_sync(Some("B".to_owned()), body).await.unwrap();
         result.unwrap();
         assert_eq!(body["to_device"]["events"], json!([]), "already received before the restart");
+    }
+
+    /// A successful initial sync carries every to-device event the
+    /// homeserver still holds, including the fallback's last batch: that
+    /// batch is dropped from the client queue. Earlier batches (acked by a
+    /// later fallback sync) stay queued.
+    #[tokio::test]
+    async fn initial_sync_drops_only_last_fallback_batch_from_queue() {
+        let mock = MockServer::start().await;
+        let dir = tempfile::TempDir::new().unwrap();
+        let client = make_client(&mock, dir.path()).await;
+        let batch = |since: &str, next: &str, body: &str| FallbackSync {
+            body: json!({"next_batch": next, "to_device": {"events": [olm_event(body)]}}),
+            since: Some(since.to_owned()),
+            next_batch: next.to_owned(),
+        };
+        client.record_sync_token("s0");
+        client.process_fallback_sync(batch("s0", "f1", "acked")).await.unwrap();
+        client.process_fallback_sync(batch("f1", "f2", "held")).await.unwrap();
+        assert_eq!(queued(&client).await, 2);
+
+        client.drop_queued_last_fallback_batch().await;
+        let left = client
+            .store
+            .ack_and_take_client_to_device("test", "@alice:localhost", "DEVICE1", None, &[], "peek")
+            .await
+            .unwrap();
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].1["content"]["ciphertext"]["c"]["body"], "acked");
     }
 
     /// A stopped loop (client removed or replaced) doesn't write its
