@@ -46,6 +46,17 @@ pub struct ClientInfo {
 // Store
 // ---------------------------------------------------------------------------
 
+/// A device's saved `/sync` position (see the `syncpositions` table).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SyncPosition {
+    pub token: String,
+    /// Keys of the most recently processed to-device events.
+    pub seen: Vec<String>,
+    /// `(next_batch, keys)` of the latest client sync response that
+    /// carried to-device events.
+    pub last_response: Option<(String, Vec<String>)>,
+}
+
 /// SQLite-backed persistence for pantalaimon.
 ///
 /// Table names intentionally match the peewee-generated names from the Python
@@ -157,6 +168,11 @@ impl PanStore {
                     -- to-device events, which the homeserver may deliver
                     -- again (see SeenToDevice in client.rs).
                     seen      TEXT NOT NULL DEFAULT '[]',
+                    -- JSON [next_batch, [keys]] of the latest client sync
+                    -- response that carried to-device events; restored so
+                    -- a client syncing from it after a restart still
+                    -- acknowledges those events (see client_response_keys).
+                    last_response TEXT,
                     PRIMARY KEY (server, user_id, device_id)
                 );
 
@@ -502,13 +518,13 @@ impl PanStore {
         server: &str,
         user_id: &str,
         device_id: &str,
-        token: &str,
-        seen: &[String],
+        position: &SyncPosition,
         still_wanted: impl FnOnce() -> bool + Send + 'static,
     ) -> Result<()> {
         let conn = self.conn.clone();
-        let seen = serde_json::to_string(seen)?;
-        let args = [server, user_id, device_id, token, &seen].map(str::to_owned);
+        let seen = serde_json::to_string(&position.seen)?;
+        let last_response = position.last_response.as_ref().map(serde_json::to_string).transpose()?;
+        let args = [server, user_id, device_id, &position.token, &seen].map(str::to_owned);
         spawn_blocking(move || -> Result<()> {
             let db = conn.lock().unwrap();
             // Checked with the connection locked, so the write is ordered
@@ -517,11 +533,12 @@ impl PanStore {
                 return Ok(());
             }
             db.execute(
-                "INSERT INTO syncpositions(server, user_id, device_id, token, seen)
-                 VALUES(?1, ?2, ?3, ?4, ?5)
+                "INSERT INTO syncpositions(server, user_id, device_id, token, seen, last_response)
+                 VALUES(?1, ?2, ?3, ?4, ?5, ?6)
                  ON CONFLICT(server, user_id, device_id)
-                 DO UPDATE SET token=excluded.token, seen=excluded.seen",
-                params![args[0], args[1], args[2], args[3], args[4]],
+                 DO UPDATE SET token=excluded.token, seen=excluded.seen,
+                               last_response=excluded.last_response",
+                params![args[0], args[1], args[2], args[3], args[4], last_response],
             )?;
             Ok(())
         })
@@ -529,26 +546,30 @@ impl PanStore {
         .context("spawn_blocking panicked")?
     }
 
-    /// The saved sync position of one device and its to-device keys, if any.
+    /// The saved sync position of one device, if any.
     pub async fn load_sync_position(
         &self,
         server: &str,
         user_id: &str,
         device_id: &str,
-    ) -> Result<Option<(String, Vec<String>)>> {
+    ) -> Result<Option<SyncPosition>> {
         let conn = self.conn.clone();
         let args = [server, user_id, device_id].map(str::to_owned);
-        spawn_blocking(move || -> Result<Option<(String, Vec<String>)>> {
+        spawn_blocking(move || -> Result<Option<SyncPosition>> {
             let db = conn.lock().unwrap();
-            let row: Option<(String, String)> = db
+            let row: Option<(String, String, Option<String>)> = db
                 .query_row(
-                    "SELECT token, seen FROM syncpositions
+                    "SELECT token, seen, last_response FROM syncpositions
                      WHERE server = ?1 AND user_id = ?2 AND device_id = ?3",
                     params![args[0], args[1], args[2]],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                 )
                 .optional()?;
-            Ok(row.map(|(token, seen)| (token, serde_json::from_str(&seen).unwrap_or_default())))
+            Ok(row.map(|(token, seen, last_response)| SyncPosition {
+                token,
+                seen: serde_json::from_str(&seen).unwrap_or_default(),
+                last_response: last_response.and_then(|r| serde_json::from_str(&r).ok()),
+            }))
         })
         .await
         .context("spawn_blocking panicked")?
@@ -1103,10 +1124,14 @@ mod tests {
         assert!(take(None, "n4").await.unwrap().is_empty(), "purged with the session");
     }
 
+    fn pos(token: &str, seen: &[String]) -> SyncPosition {
+        SyncPosition { token: token.to_owned(), seen: seen.to_vec(), last_response: None }
+    }
+
     #[tokio::test]
     async fn test_sync_position_not_written_when_unwanted() {
         let (store, _dir) = make_store().await;
-        store.save_sync_position("local", "@alice:localhost", "DEV1", "s1", &[], || false).await.unwrap();
+        store.save_sync_position("local", "@alice:localhost", "DEV1", &pos("s1", &[]), || false).await.unwrap();
         assert_eq!(store.load_sync_position("local", "@alice:localhost", "DEV1").await.unwrap(), None);
     }
 
@@ -1114,10 +1139,12 @@ mod tests {
     async fn test_sync_position_is_per_device() {
         let (store, _dir) = make_store().await;
         let seen = vec!["k1".to_owned()];
-        store.save_sync_position("local", "@alice:localhost", "DEV1", "s1", &[], || true).await.unwrap();
-        store.save_sync_position("local", "@alice:localhost", "DEV1", "s2", &seen, || true).await.unwrap();
+        store.save_sync_position("local", "@alice:localhost", "DEV1", &pos("s1", &[]), || true).await.unwrap();
+        let mut second = pos("s2", &seen);
+        second.last_response = Some(("b2".to_owned(), seen.clone()));
+        store.save_sync_position("local", "@alice:localhost", "DEV1", &second, || true).await.unwrap();
         let load = |d: &'static str| store.load_sync_position("local", "@alice:localhost", d);
-        assert_eq!(load("DEV1").await.unwrap(), Some(("s2".to_owned(), seen)));
+        assert_eq!(load("DEV1").await.unwrap(), Some(second));
         assert_eq!(load("DEV2").await.unwrap(), None, "another device never sees it");
         store.delete_sync_position("local", "@alice:localhost", "DEV1").await.unwrap();
         assert_eq!(load("DEV1").await.unwrap(), None);

@@ -60,7 +60,7 @@ use tracing::{debug, info, warn};
 use crate::{
     config::ServerConfig,
     messages::{DaemonToUi, UiToDaemon},
-    store::PanStore,
+    store::{PanStore, SyncPosition},
 };
 
 /// How long to hold an outgoing send open while waiting for a manual
@@ -477,11 +477,20 @@ impl PanClient {
             .load_sync_position(&self.server_conf.name, &self.user_id, &self.device_id)
             .await
         {
-            Ok(Some((token, seen))) => {
+            Ok(Some(SyncPosition { token, seen, last_response })) => {
                 {
                     let mut current = self.sync_token.lock().unwrap_or_else(|e| e.into_inner());
                     if current.is_none() {
                         *current = Some(token);
+                    }
+                }
+                // A client syncing from its last response after a restart
+                // still acknowledges that response's events, so the
+                // fallback's queued copies of them aren't delivered again.
+                if let Some((next_batch, keys)) = last_response {
+                    let mut remembered = self.client_response_keys.lock().unwrap_or_else(|e| e.into_inner());
+                    if remembered.is_empty() {
+                        remembered.push_back((next_batch, keys));
                     }
                 }
                 // The last fallback batch before a restart is still on the
@@ -725,13 +734,15 @@ impl PanClient {
 
             // The position doesn't move to this response's `next_batch`: the
             // client may never get the response (see `record_client_since`).
-            // Save the current position with the new keys, though, when the
-            // batch fed new to-device events: only then can a replay after a
-            // restart do harm.
-            if let Ok(outcome) = &result {
-                if outcome.received && !outcome.keys.is_empty() {
-                    client.persist_sync_position().await;
-                }
+            // Save the current position, the new keys and this response's
+            // keys, though, when the response carried to-device events:
+            // only then can a replay or redelivery after a restart do harm.
+            let carried_to_device = body
+                .pointer("/to_device/events")
+                .and_then(|v| v.as_array())
+                .is_some_and(|events| !events.is_empty());
+            if received && result.is_ok() && carried_to_device {
+                client.persist_sync_position().await;
             }
 
             // If the OlmMachine didn't take the to-device events, the client
@@ -917,9 +928,18 @@ impl PanClient {
         // `since` past them, so after a restart they can be delivered
         // again; the saved keys let the dedupe drop them.
         let seen = self.seen_to_device.lock().unwrap_or_else(|e| e.into_inner()).recent(PERSISTED_SEEN_KEYS);
+        let last_response = self
+            .client_response_keys
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .rev()
+            .find(|(_, keys)| !keys.is_empty())
+            .cloned();
+        let position = SyncPosition { token: position, seen, last_response };
         if let Err(e) = self
             .store
-            .save_sync_position(&self.server_conf.name, &self.user_id, &self.device_id, &position, &seen, {
+            .save_sync_position(&self.server_conf.name, &self.user_id, &self.device_id, &position, {
                 // A stopped client was removed or replaced, and its session
                 // may be purged; don't write its position back. Checked
                 // under the store's lock: every purge stops the client
@@ -2982,7 +3002,7 @@ mod fallback_sync_tests {
             .load_sync_position("test", "@alice:localhost", "DEVICE1")
             .await
             .unwrap()
-            .map(|(token, _)| token)
+            .map(|p| p.token)
     }
 
     fn current(client: &PanClient) -> Option<String> {
@@ -3036,7 +3056,13 @@ mod fallback_sync_tests {
         let key = to_device_key(&event).unwrap();
         client
             .store
-            .save_sync_position("test", "@alice:localhost", "DEVICE1", "fb1", &[key], || true)
+            .save_sync_position(
+                "test",
+                "@alice:localhost",
+                "DEVICE1",
+                &SyncPosition { token: "fb1".to_owned(), seen: vec![key], last_response: None },
+                || true,
+            )
             .await
             .unwrap();
 
@@ -3060,7 +3086,12 @@ mod fallback_sync_tests {
     }
 
     async fn saved_full(client: &PanClient) -> Option<(String, Vec<String>)> {
-        client.store.load_sync_position("test", "@alice:localhost", "DEVICE1").await.unwrap()
+        client
+            .store
+            .load_sync_position("test", "@alice:localhost", "DEVICE1")
+            .await
+            .unwrap()
+            .map(|p| (p.token, p.seen))
     }
 
     /// A client sync that fed new to-device events saves the position (the
@@ -3242,6 +3273,44 @@ mod fallback_sync_tests {
         client.fail_receive_sync_changes.store(true, Ordering::SeqCst);
         let (_, result) = client.process_client_sync(None, sync(11)).await.unwrap();
         assert!(result.is_err(), "the count restarts after a success");
+    }
+
+    /// The latest client response's keys survive a restart: after the
+    /// fallback re-queues that response's events, a client syncing from its
+    /// `next_batch` still acknowledges them instead of getting them again.
+    #[tokio::test]
+    async fn last_client_response_survives_restart() {
+        let mock = MockServer::start().await;
+        let dir = tempfile::TempDir::new().unwrap();
+        let event = olm_event("e");
+        {
+            let client = make_client(&mock, dir.path()).await;
+            client.record_client_since("A").await;
+            let body = json!({"next_batch": "B", "to_device": {"events": [event.clone()]}});
+            client.process_client_sync(Some("A".to_owned()), body).await.unwrap().1.unwrap();
+        }
+
+        // Restart; the fallback (from A) takes the same event and queues it.
+        let client = make_client(&mock, dir.path()).await;
+        client.clone().start_sync().await;
+        client.stop_sync();
+        client
+            .store
+            .queue_client_to_device(
+                "test",
+                "@alice:localhost",
+                "DEVICE1",
+                vec![(to_device_key(&event), event)],
+                CLIENT_TO_DEVICE_QUEUE_CAP,
+                || true,
+            )
+            .await
+            .unwrap();
+
+        let body = json!({"next_batch": "C", "to_device": {"events": []}});
+        let (body, result) = client.process_client_sync(Some("B".to_owned()), body).await.unwrap();
+        result.unwrap();
+        assert_eq!(body["to_device"]["events"], json!([]), "already received before the restart");
     }
 
     /// A stopped loop (client removed or replaced) doesn't write its

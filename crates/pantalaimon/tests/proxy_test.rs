@@ -2003,7 +2003,7 @@ async fn test_fallback_sync_runs_when_no_client_syncs() {
 
     let saved =
         daemon.store.load_sync_position("test", "@alice:localhost", "DEVICE1").await.unwrap();
-    assert!(saved.is_some_and(|(t, _)| t.starts_with("fb")), "position is persisted");
+    assert!(saved.is_some_and(|p| p.token.starts_with("fb")), "position is persisted");
 
     // Purging the session (logout, stale replacement) forgets the position,
     // so another device of the same user never starts from it.
