@@ -223,9 +223,10 @@ pub struct PanClient {
     /// re-fetches (and queues) the window of a response the client read
     /// but didn't follow up on, like a one-shot background sync.
     client_response_keys: std::sync::Mutex<std::collections::VecDeque<(String, Vec<String>)>>,
-    /// Set while a fallback sync's post-sync tasks run (see
+    /// Runs a fallback sync's post-sync tasks one at a time, with a rerun
+    /// for batches that arrive meanwhile (see
     /// `spawn_fallback_post_sync_tasks`).
-    fallback_post_sync_running: AtomicBool,
+    fallback_post_sync: RerunGate,
     /// Consecutive client syncs whose to-device batch the OlmMachine
     /// rejected (see `CLIENT_RECEIVE_FAILURE_LIMIT`). Reset on success.
     client_receive_failures: std::sync::atomic::AtomicU32,
@@ -448,7 +449,7 @@ impl PanClient {
             seen_to_device: std::sync::Mutex::new(SeenToDevice::default()),
             to_device_lock: AsyncMutex::new(()),
             client_receive_failures: std::sync::atomic::AtomicU32::new(0),
-            fallback_post_sync_running: AtomicBool::new(false),
+            fallback_post_sync: RerunGate::default(),
             client_response_keys: std::sync::Mutex::new(std::collections::VecDeque::new()),
             #[cfg(test)]
             fail_receive_sync_changes: AtomicBool::new(false),
@@ -715,24 +716,36 @@ impl PanClient {
     /// Run the post-sync tasks for a fallback sync in their own task, like
     /// the client path does. Awaiting them in the loop would let one stalled
     /// upstream request (the shared HTTP client has no timeout) stop the
-    /// fallback for good, silently. At most one runs at a time: while one
-    /// is still going, later batches skip it, which loses nothing, because
-    /// a run flushes every outstanding request and verification step.
+    /// fallback for good, silently. At most one runs at a time. A batch that
+    /// arrives while one runs asks for one more pass instead of starting its
+    /// own: the running pass may already be past `check_pending_requests`,
+    /// so without the rerun a verification answer in that batch would wait
+    /// for the next sync, up to a full long-poll later.
     fn spawn_fallback_post_sync_tasks(self: &Arc<Self>) {
-        if self.fallback_post_sync_running.swap(true, Ordering::SeqCst) {
-            debug!(user_id = %self.user_id, "previous fallback post-sync tasks still running; skipping");
+        if !self.fallback_post_sync.request() {
+            debug!(user_id = %self.user_id, "fallback post-sync tasks running; queued one more pass");
             return;
         }
+        // Clears `running` if the task ends or panics while it holds it.
         struct Running(Arc<PanClient>);
         impl Drop for Running {
             fn drop(&mut self) {
-                self.0.fallback_post_sync_running.store(false, Ordering::SeqCst);
+                self.0.fallback_post_sync.release();
             }
         }
-        let running = Running(self.clone());
+        let client = self.clone();
+        let mut running = Some(Running(self.clone()));
         tokio::spawn(async move {
-            running.0.clone().run_post_sync_tasks().await;
-            drop(running);
+            loop {
+                while client.fallback_post_sync.take_pass() {
+                    client.clone().run_post_sync_tasks().await;
+                }
+                drop(running.take());
+                if !client.fallback_post_sync.reacquire() {
+                    break;
+                }
+                running = Some(Running(client.clone()));
+            }
         });
     }
 
@@ -2933,6 +2946,43 @@ impl PanClient {
     }
 }
 
+/// Single-runner gate with a rerun flag: [`request`](Self::request) asks
+/// for a pass and says whether the caller must start the runner; the runner
+/// loops on [`take_pass`](Self::take_pass), then [`release`](Self::release)s
+/// and [`reacquire`](Self::reacquire)s to catch a request that came in
+/// between its last `take_pass` and the release.
+#[derive(Default)]
+struct RerunGate {
+    running: AtomicBool,
+    pending: AtomicBool,
+}
+
+impl RerunGate {
+    /// Ask for a pass. `true`: no runner is active and the caller is now
+    /// it. `false`: the active runner will make the pass.
+    fn request(&self) -> bool {
+        self.pending.store(true, Ordering::SeqCst);
+        !self.running.swap(true, Ordering::SeqCst)
+    }
+
+    /// Runner: claim the pending pass, if any.
+    fn take_pass(&self) -> bool {
+        self.pending.swap(false, Ordering::SeqCst)
+    }
+
+    /// Runner: stop being the runner.
+    fn release(&self) {
+        self.running.store(false, Ordering::SeqCst);
+    }
+
+    /// Runner, after `release`: `true` if a pass was requested meanwhile
+    /// and no other runner took it, in which case the caller is the runner
+    /// again.
+    fn reacquire(&self) -> bool {
+        self.pending.load(Ordering::SeqCst) && !self.running.swap(true, Ordering::SeqCst)
+    }
+}
+
 /// Short name of a verification request state, for logs.
 fn request_state_name(state: &VerificationRequestState) -> &'static str {
     match state {
@@ -3062,6 +3112,44 @@ mod tests {
         let second = prune_old_inbound_sessions(&f.path().to_path_buf()).unwrap();
         assert_eq!(second, 0, "second prune should find nothing to delete");
         assert_eq!(count_sessions(f.path()), 1);
+    }
+
+    #[test]
+    fn rerun_gate_runs_a_pass_requested_while_running() {
+        let gate = RerunGate::default();
+        assert!(gate.request(), "first request starts the runner");
+        assert!(gate.take_pass());
+        // A batch arrives while the pass runs.
+        assert!(!gate.request(), "runner already active");
+        assert!(gate.take_pass(), "runner makes one more pass");
+        assert!(!gate.take_pass());
+        gate.release();
+        assert!(!gate.reacquire(), "nothing pending");
+        assert!(gate.request(), "idle again: next request starts a runner");
+    }
+
+    #[test]
+    fn rerun_gate_catches_a_request_between_last_pass_and_release() {
+        let gate = RerunGate::default();
+        assert!(gate.request());
+        assert!(gate.take_pass());
+        assert!(!gate.take_pass());
+        // Request lands after the runner's last check, before it releases.
+        assert!(!gate.request());
+        gate.release();
+        assert!(gate.reacquire(), "runner takes the late request");
+        assert!(gate.take_pass());
+    }
+
+    #[test]
+    fn rerun_gate_reacquire_yields_to_a_new_runner() {
+        let gate = RerunGate::default();
+        assert!(gate.request());
+        assert!(gate.take_pass());
+        gate.release();
+        // A new request after the release starts its own runner.
+        assert!(gate.request());
+        assert!(!gate.reacquire(), "old runner must not run alongside it");
     }
 
     #[tokio::test]
