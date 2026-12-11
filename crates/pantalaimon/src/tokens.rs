@@ -982,7 +982,12 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn cancelled_keyring_call_counts_as_hung() {
         let (store, _dir) = make_store().await;
-        let ks = FakeKeyring::leak_hanging();
+        // Hang far longer than the elapsed bound below, so the bound can be
+        // loose enough for slow CI disks and still catch a wait on this call.
+        let ks: &'static FakeKeyring = Box::leak(Box::new(FakeKeyring {
+            hang: Some(KEYRING_TIMEOUT * 10),
+            ..Default::default()
+        }));
         let cancelled =
             tokio::time::timeout(KEYRING_TIMEOUT / 4, save(&store, ks, true, U, D, "old")).await;
         assert!(cancelled.is_err(), "save should still be running");
@@ -992,10 +997,11 @@ mod tests {
         save(&store, ks, true, U, D, "new").await.unwrap();
         // The second save never reached the keyring: that is the fail-fast
         // proof. The elapsed check only rules out waiting on the hung call
-        // (which would take at least KEYRING_TIMEOUT); a tighter bound also
-        // times the pan.db fallback write and flaked on slow CI runners.
+        // (which would take most of its 10x hang). It also times the pan.db
+        // writes (pending-delete note and fallback token), which took over
+        // KEYRING_TIMEOUT on a CI runner, so it allows 5x.
         assert_eq!(ks.calls.load(Ordering::SeqCst), 1, "second save reached the keyring");
-        assert!(started.elapsed() < KEYRING_TIMEOUT, "did not fail fast");
+        assert!(started.elapsed() < KEYRING_TIMEOUT * 5, "did not fail fast");
         assert_eq!(db_token(&store).await.as_deref(), Some("new"));
     }
 
