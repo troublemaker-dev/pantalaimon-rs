@@ -246,7 +246,11 @@ impl ProxyDaemon {
         let user_id = client.user_id.clone();
         self.bind_token(&user_id, &client.access_token());
         self.refused.retain(|_, (_, u, _)| *u != user_id);
-        self.pan_clients.insert(user_id, client);
+        if let Some(old) = self.pan_clients.insert(user_id, client.clone()) {
+            if !Arc::ptr_eq(&old, &client) {
+                old.stop_sync();
+            }
+        }
     }
 
     /// Switch `client` to `token` after a fresh login for the same device:
@@ -399,7 +403,9 @@ impl ProxyDaemon {
         self.token_to_user.retain(|_, u| u != user_id);
         self.token_history.remove(user_id);
         self.refused.retain(|_, (_, u, _)| u != user_id);
-        self.pan_clients.remove(user_id).map(|(_, client)| client)
+        let client = self.pan_clients.remove(user_id).map(|(_, client)| client)?;
+        client.stop_sync();
+        Some(client)
     }
 
     /// Forget a saved session on disk: its access token (DB row and keyring
@@ -408,6 +414,16 @@ impl ProxyDaemon {
     /// survive if it comes back.
     pub async fn purge_session(&self, user_id: &str, device_id: &str, remove_crypto_store: bool) {
         info!(%user_id, %device_id, remove_crypto_store, "Purging saved session");
+
+        // Stop the device's sync work first if it is still served (a login
+        // as a new device purges the old one before replacing its client):
+        // its writes check the stop flag under the store lock, so none can
+        // land after the deletes below.
+        if let Some(client) = self.pan_clients.get(user_id).map(|c| c.clone()) {
+            if client.device_id == device_id {
+                client.stop_sync();
+            }
+        }
 
         if let Err(e) = crate::tokens::delete(
             &self.store,
@@ -419,6 +435,13 @@ impl ProxyDaemon {
         .await
         {
             warn!(%user_id, %device_id, "Failed to delete access token: {e:#}");
+        }
+        // The device's sync position goes with its session: if the
+        // device comes back, a sync without `since` loses nothing.
+        if let Err(e) =
+            self.store.delete_sync_position(&self.server_conf.name, user_id, device_id).await
+        {
+            warn!(%user_id, %device_id, "Failed to delete sync position: {e:#}");
         }
         if remove_crypto_store {
             let crypto_dir = crate::client::crypto_store_dir(&self.data_dir, user_id, device_id);
@@ -554,7 +577,8 @@ impl ProxyDaemon {
         }
     }
 
-    fn registered_client(&self, token: &str) -> Option<Arc<PanClient>> {
+    /// The client registered for `token`, without any homeserver lookup.
+    pub fn registered_client(&self, token: &str) -> Option<Arc<PanClient>> {
         let user_id = self.token_to_user.get(token)?;
         self.pan_clients.get(user_id.as_str()).map(|r| r.clone())
     }

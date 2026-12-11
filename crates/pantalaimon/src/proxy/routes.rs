@@ -396,7 +396,15 @@ pub async fn sync(
         .map(|q| !q.split('&').any(|kv| kv.starts_with("since=")))
         .unwrap_or(true);
 
+    // While a client sync is in flight, pantalaimon's own fallback sync
+    // stays off (see `PanClient::fallback_sync_loop`).
     if is_initial_sync {
+        let registered = token.as_deref().and_then(|t| daemon.registered_client(t));
+        let _sync_guard = registered.as_ref().map(|c| c.client_sync_guard());
+        // Sent (or dropped) when this request ends: releases the guard the
+        // background task below takes on a client it creates, and hands it
+        // the body of a successful response.
+        let (request_done, request_done_rx) = tokio::sync::oneshot::channel::<Bytes>();
         debug!("initial sync — proxy-passing without processing");
         // Trigger PanClient creation in the background while the homeserver
         // is generating the (potentially slow) full-state response.  Without
@@ -404,10 +412,64 @@ pub async fn sync(
         // and panctl commands fail with "no PanClient for user".
         if let Some(tok) = token {
             let d = daemon.clone();
-            tokio::spawn(async move { d.resolve_client(&tok).await });
+            let already_guarded = registered.is_some();
+            tokio::spawn(async move {
+                let client = d.resolve_client(&tok).await;
+                // A token not bound yet (a resumed session, a refreshed
+                // token): its client is created now, and its fallback idle
+                // timer starts at creation. Hold the guard on it until this
+                // initial sync ends, or a long one would let the fallback
+                // take (and acknowledge) the to-device events it carries.
+                let _guard = client.as_ref().filter(|_| !already_guarded).map(|c| c.client_sync_guard());
+                // The client now has this initial sync's to-device events;
+                // see `PanClient::note_initial_sync`.
+                if let (Ok(body), Some(client)) = (request_done_rx.await, &client) {
+                    client.note_initial_sync(body).await;
+                }
+            });
         }
-        return daemon.forward_request(req).await;
+        let resp = daemon.forward_request(req).await?;
+        if !resp.status().is_success() {
+            return Ok(resp);
+        }
+        // `forward_request` buffered the body. Hand the client the bytes at
+        // once; the background task reads their to-device events (a
+        // refcounted clone, no copy).
+        let (resp_parts, resp_body) = resp.into_parts();
+        let bytes = axum::body::to_bytes(resp_body, usize::MAX).await.map_err(|_| AppError::Body)?;
+        let _ = request_done.send(bytes.clone());
+        return Ok(Response::from_parts(resp_parts, Body::from(bytes)));
     }
+
+    let since = url::form_urlencoded::parse(req.uri().query().unwrap_or("").as_bytes())
+        .find(|(k, _)| k == "since")
+        .map(|(_, v)| v.into_owned());
+    // A registered token takes the guard and records its `since` at once,
+    // without any homeserver call.
+    let registered = token.as_deref().and_then(|t| daemon.registered_client(t));
+    let _sync_guard = registered.as_ref().map(|c| c.client_sync_guard());
+    if let (Some(client), Some(since)) = (&registered, &since) {
+        client.record_client_since(since).await;
+    }
+    // A token not bound yet (the first sync after a token refresh) must
+    // hold the guard for its long-poll too, or the fallback could run
+    // alongside it. Resolving it can take a whoami round trip, so do it
+    // alongside the forward rather than before it; the guard is taken as
+    // soon as the client is known.
+    let early_resolve = match (&registered, &token) {
+        (None, Some(tok)) => {
+            let (d, tok, since) = (daemon.clone(), tok.clone(), since.clone());
+            Some(tokio::spawn(async move {
+                let client = d.resolve_client(&tok).await?;
+                let guard = client.client_sync_guard();
+                if let Some(since) = &since {
+                    client.record_client_since(since).await;
+                }
+                Some((client, guard))
+            }))
+        }
+        _ => None,
+    };
 
     // Forward the sync request to the homeserver.
     let (parts, body) = req.into_parts();
@@ -434,23 +496,71 @@ pub async fn sync(
     let resp_bytes = upstream_resp.bytes().await?;
     debug!(elapsed_ms = t0.elapsed().as_millis(), body_bytes = resp_bytes.len(), "homeserver sync response received");
 
+    // As before this sync was guarded, use the client only for a
+    // successful response. An early resolve still running is left to
+    // finish (its handle is dropped, detaching it), never aborted:
+    // `resolve_client` registers clients, switches tokens and saves
+    // sessions across await points, and cutting it off there leaves a
+    // served client without its saved session. Its guard is released when
+    // it ends.
+    let mut _early_guard = None;
+    let client = if !status.is_success() {
+        drop(early_resolve);
+        None
+    } else if let Some(task) = early_resolve {
+        match task.await {
+            Ok(Some((client, guard))) => {
+                _early_guard = Some(guard);
+                Some(client)
+            }
+            _ => None,
+        }
+    } else {
+        match &token {
+            Some(tok) => daemon.resolve_client(tok).await,
+            None => None,
+        }
+    };
+
     if status.is_success() {
-        if let Some(tok) = token {
-            if let Some(client) = daemon.resolve_client(&tok).await {
+        {
+            if let Some(client) = &client {
                 let t_parse = std::time::Instant::now();
-                if let Ok(mut body_json) = serde_json::from_slice::<serde_json::Value>(&resp_bytes)
+                if let Ok(body_json) = serde_json::from_slice::<serde_json::Value>(&resp_bytes)
                 {
                     debug!(elapsed_ms = t_parse.elapsed().as_millis(), "json parse");
                     let t_process = std::time::Instant::now();
-                    if let Err(e) = client.process_sync(&mut body_json).await {
-                        warn!("process_sync error: {e}");
-                    } else if let Ok(patched) = {
+                    // Processed in its own task (see `process_client_sync`),
+                    // which also records and saves the sync position.
+                    // A failure must not hand the response to the client:
+                    // with its `next_batch`, the client's next request would
+                    // make the homeserver delete to-device events the
+                    // OlmMachine never got. Fail the request instead; the
+                    // client retries with the same `since`.
+                    let body_json = match client.process_client_sync(since.clone(), body_json).await {
+                        Some((body, Ok(()))) => Some(body),
+                        Some((_, Err(e))) => {
+                            warn!("process_sync error: {e:#}; failing this sync so the client retries it");
+                            return Ok(matrix_error(
+                                StatusCode::SERVICE_UNAVAILABLE,
+                                "pantalaimon could not process this sync's encryption data; retry",
+                            ));
+                        }
+                        None => {
+                            warn!("process_sync task panicked; failing this sync so the client retries it");
+                            return Ok(matrix_error(
+                                StatusCode::SERVICE_UNAVAILABLE,
+                                "pantalaimon could not process this sync's encryption data; retry",
+                            ));
+                        }
+                    };
+                    if let Some(Ok(patched)) = body_json.map(|body_json| {
                         debug!(elapsed_ms = t_process.elapsed().as_millis(), "process_sync");
                         let t_ser = std::time::Instant::now();
                         let v = serde_json::to_vec(&body_json);
                         debug!(elapsed_ms = t_ser.elapsed().as_millis(), "json serialize");
                         v
-                    } {
+                    }) {
                         tokio::spawn(client.clone().run_post_sync_tasks());
                         let mut resp_builder = Response::builder().status(status.as_u16());
                         for (name, value) in &resp_headers {
@@ -1020,6 +1130,81 @@ fn build_response(
 mod tests {
     use super::*;
     use axum::body::Body;
+
+    /// A client sync whose to-device events the OlmMachine failed to take
+    /// is failed with 503: the client must not get its `next_batch`, or its
+    /// next request would make the homeserver delete those events.
+    #[tokio::test]
+    async fn test_sync_fails_when_olm_machine_rejects_to_device() {
+        use std::sync::atomic::Ordering;
+        use tower::ServiceExt;
+        use wiremock::{matchers::{method, path}, Mock, MockServer, ResponseTemplate};
+
+        let mock = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/_matrix/client/v3/login"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "user_id": "@alice:localhost", "device_id": "DEVICE1", "access_token": "tok"
+            })))
+            .mount(&mock)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/_matrix/client/v3/sync"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "next_batch": "c2",
+                "to_device": {"events": [{"sender": "@bob:localhost", "type": "m.room.encrypted",
+                    "content": {"algorithm": "m.olm.v1.curve25519-aes-sha2", "sender_key": "k",
+                                "ciphertext": {"c": {"type": 1, "body": "b"}}}}]}
+            })))
+            .mount(&mock)
+            .await;
+        Mock::given(wiremock::matchers::any())
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({})))
+            .mount(&mock)
+            .await;
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = std::sync::Arc::new(crate::store::PanStore::new(dir.path()).await.unwrap());
+        let conf = crate::config::ServerConfig {
+            name: "test".to_owned(),
+            homeserver: url::Url::parse(&mock.uri()).unwrap(),
+            listen_address: std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            listen_port: 8009,
+            proxy: None,
+            ssl: false,
+            ignore_verification: false,
+            tofu: false,
+            use_keyring: false,
+            search_requests: false,
+            index_encrypted_only: false,
+            indexing_batch_size: 100,
+            history_fetch_delay: 3.0,
+            drop_old_keys: false,
+        };
+        let daemon = ProxyDaemon::new(conf, store, dir.path().to_path_buf(), None).await.unwrap();
+        let router = crate::proxy::build_router(daemon.clone());
+        let login = axum::http::Request::builder()
+            .method("POST")
+            .uri("/_matrix/client/v3/login")
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"type":"m.login.password","password":"pw"}"#))
+            .unwrap();
+        assert_eq!(router.clone().oneshot(login).await.unwrap().status(), 200);
+
+        let client = daemon.pan_clients.get("@alice:localhost").unwrap().clone();
+        client.fail_receive_sync_changes.store(true, Ordering::SeqCst);
+        let sync = axum::http::Request::builder()
+            .uri("/_matrix/client/v3/sync?since=c1&timeout=0")
+            .header("Authorization", "Bearer tok")
+            .body(Body::empty())
+            .unwrap();
+        let resp = router.oneshot(sync).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["errcode"], "M_UNKNOWN");
+        assert!(body.get("next_batch").is_none(), "the client must not get next_batch");
+    }
 
     fn req_with_bearer(token: &str) -> Request {
         axum::http::Request::builder()

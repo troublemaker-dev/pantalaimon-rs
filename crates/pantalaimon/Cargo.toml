@@ -20,6 +20,8 @@ axum = { workspace = true }
 reqwest = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+# Keys for to-device dedupe (client.rs); same version matrix-sdk-crypto uses.
+sha2 = "0.11"
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 anyhow = { workspace = true }

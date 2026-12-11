@@ -4,6 +4,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## Unreleased
+
+### Fixed
+- `panctl start-verification` no longer waits forever when no Matrix client is syncing through pantalaimon (for example after logging in with curl), and verification requests from other devices now reach panctl in that case too ([#3]). When no client has synced through pantalaimon for 30 seconds, pantalaimon runs its own `/sync` for the session, limited to encryption data (no room events), and stops as soon as a client syncs again. Starting a verification triggers this sync at once. To-device events this sync takes from the homeserver are kept for the Matrix client and delivered in its next syncs.
+
+[#3]: https://github.com/troublemaker-dev/pantalaimon-rs/issues/3
+
 ## 0.12.0 2026-12-10
 
 ### Added

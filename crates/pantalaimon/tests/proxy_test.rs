@@ -1927,3 +1927,635 @@ async fn test_logout_all_from_second_device_purges_served_device() {
     assert_eq!(saved_token(&daemon, "DEVICE1").await, None);
     assert!(daemon.pan_clients.get("@alice:localhost").is_none());
 }
+
+// ─── Fallback sync (no client syncing through pantalaimon) ───────────────────
+
+/// Mount a `/sync` stub that answers every request after `delay` with
+/// `next_batch` = the request's `since` plus `"+"` (or `"fb"` without one).
+async fn mount_sync_echo(mock: &MockServer, delay: Duration) {
+    Mock::given(method("GET"))
+        .and(path("/_matrix/client/v3/sync"))
+        .respond_with(move |req: &wiremock::Request| {
+            let since = req
+                .url
+                .query_pairs()
+                .find(|(k, _)| k == "since")
+                .map(|(_, v)| v.into_owned());
+            let next = since.map(|s| format!("{s}+")).unwrap_or_else(|| "fb".to_owned());
+            ResponseTemplate::new(200)
+                .set_body_json(json!({"next_batch": next, "to_device": {"events": []}}))
+                .set_delay(delay)
+        })
+        .mount(mock)
+        .await;
+}
+
+/// `since` values of the fallback syncs (the ones carrying a `filter`)
+/// the homeserver has received so far.
+async fn fallback_syncs(mock: &MockServer) -> Vec<Option<String>> {
+    mock.received_requests()
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|r| r.url.path() == "/_matrix/client/v3/sync")
+        .filter(|r| r.url.query_pairs().any(|(k, _)| k == "filter"))
+        .map(|r| r.url.query_pairs().find(|(k, _)| k == "since").map(|(_, v)| v.into_owned()))
+        .collect()
+}
+
+async fn wait_for_fallback_syncs(mock: &MockServer, n: usize) -> Vec<Option<String>> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let syncs = fallback_syncs(mock).await;
+        if syncs.len() >= n {
+            return syncs;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "expected {n} fallback syncs, saw {syncs:?}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+fn client_sync(since: &str) -> Request<Body> {
+    Request::builder()
+        .uri(format!("/_matrix/client/v3/sync?since={since}&timeout=0"))
+        .header("Authorization", "Bearer syt_test_token")
+        .body(Body::empty())
+        .unwrap()
+}
+
+/// With no client syncing, pantalaimon syncs on its own (issue #3), chains
+/// `since` from one fallback sync to the next and persists the position.
+#[tokio::test]
+async fn test_fallback_sync_runs_when_no_client_syncs() {
+    let mock = MockServer::start().await;
+    mount_crypto_noise(&mock).await;
+    mount_sync_echo(&mock, Duration::from_millis(50)).await;
+    let (daemon, router, _dir) = make_daemon(&mock).await;
+    let _router = do_login(router, &mock).await;
+
+    let client = daemon.pan_clients.get("@alice:localhost").unwrap().clone();
+    client.set_fallback_sync_idle(Duration::from_millis(50));
+
+    let syncs = wait_for_fallback_syncs(&mock, 3).await;
+    assert_eq!(syncs[0], None, "first fallback sync has no position yet");
+    assert_eq!(syncs[1].as_deref(), Some("fb"));
+    assert_eq!(syncs[2].as_deref(), Some("fb+"));
+
+    let saved =
+        daemon.store.load_sync_position("test", "@alice:localhost", "DEVICE1").await.unwrap();
+    assert!(saved.is_some_and(|p| p.token.starts_with("fb")), "position is persisted");
+
+    // Purging the session (logout, stale replacement) forgets the position,
+    // so another device of the same user never starts from it.
+    daemon.remove_client("@alice:localhost");
+    daemon.purge_session("@alice:localhost", "DEVICE1", false).await;
+    let saved =
+        daemon.store.load_sync_position("test", "@alice:localhost", "DEVICE1").await.unwrap();
+    assert_eq!(saved, None, "purge_session deletes the position");
+}
+
+/// The fallback sync continues from the last client sync's `since` (what
+/// the client acknowledged), and never runs while a client sync is in
+/// flight.
+#[tokio::test]
+async fn test_fallback_sync_follows_client_and_pauses_for_it() {
+    let mock = MockServer::start().await;
+    mount_crypto_noise(&mock).await;
+    mount_sync_echo(&mock, Duration::from_millis(400)).await;
+    let (daemon, router, _dir) = make_daemon(&mock).await;
+    let router = do_login(router, &mock).await;
+
+    // Start a client sync (400ms upstream), then shorten the idle time
+    // while it is in flight: no fallback sync may start meanwhile. (Set
+    // before the client sync, the idle time could run out first.)
+    let in_flight = tokio::spawn(router.oneshot(client_sync("c1")));
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let client = daemon.pan_clients.get("@alice:localhost").unwrap().clone();
+    client.set_fallback_sync_idle(Duration::from_millis(50));
+
+    let resp = in_flight.await.unwrap().unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(body_json(resp).await["next_batch"], "c1+");
+    assert!(
+        fallback_syncs(&mock).await.is_empty(),
+        "no fallback sync while a client sync is in flight"
+    );
+
+    let syncs = wait_for_fallback_syncs(&mock, 1).await;
+    assert_eq!(
+        syncs[0].as_deref(),
+        Some("c1"),
+        "fallback continues from the client's acknowledged position (its last since)"
+    );
+}
+
+/// Removing the client (logout, replacement) stops its fallback sync loop.
+#[tokio::test]
+async fn test_fallback_sync_stops_when_client_removed() {
+    let mock = MockServer::start().await;
+    mount_crypto_noise(&mock).await;
+    mount_sync_echo(&mock, Duration::from_millis(20)).await;
+    let (daemon, router, _dir) = make_daemon(&mock).await;
+    let _router = do_login(router, &mock).await;
+
+    let client = daemon.pan_clients.get("@alice:localhost").unwrap().clone();
+    client.set_fallback_sync_idle(Duration::from_millis(10));
+    wait_for_fallback_syncs(&mock, 1).await;
+
+    daemon.remove_client("@alice:localhost");
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let after_stop = fallback_syncs(&mock).await.len();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(fallback_syncs(&mock).await.len(), after_stop, "no fallback syncs after removal");
+}
+
+fn olm_to_device(body: &str) -> Value {
+    json!({
+        "sender": "@bob:localhost",
+        "type": "m.room.encrypted",
+        "content": {
+            "algorithm": "m.olm.v1.curve25519-aes-sha2",
+            "sender_key": "bobcurve",
+            "ciphertext": {"alicecurve": {"type": 1, "body": body}}
+        }
+    })
+}
+
+/// Bodies (the `ciphertext.alicecurve.body` field) of the to-device events
+/// in a sync response.
+fn to_device_bodies(body: &Value) -> Vec<String> {
+    body["to_device"]["events"]
+        .as_array()
+        .map(|events| {
+            events
+                .iter()
+                .filter_map(|e| e["content"]["ciphertext"]["alicecurve"]["body"].as_str())
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// The homeserver keeps the fallback's last batch until a sync sends a
+/// `since` past it, so a client resuming from an older `since` gets those
+/// to-device events again. The client still gets them (once), alongside
+/// new ones; only the OlmMachine input skips what it already took.
+#[tokio::test]
+async fn test_client_sync_keeps_to_device_events_fallback_processed() {
+    let mock = MockServer::start().await;
+    mount_crypto_noise(&mock).await;
+    Mock::given(method("GET"))
+        .and(path("/_matrix/client/v3/sync"))
+        .respond_with(|req: &wiremock::Request| {
+            let is_fallback = req.url.query_pairs().any(|(k, _)| k == "filter");
+            let events = if is_fallback {
+                vec![olm_to_device("replayed")]
+            } else {
+                vec![olm_to_device("replayed"), olm_to_device("new")]
+            };
+            ResponseTemplate::new(200)
+                .set_body_json(json!({"next_batch": "n", "to_device": {"events": events}}))
+                .set_delay(Duration::from_millis(30))
+        })
+        .mount(&mock)
+        .await;
+    let (daemon, router, _dir) = make_daemon(&mock).await;
+    let router = do_login(router, &mock).await;
+
+    let client = daemon.pan_clients.get("@alice:localhost").unwrap().clone();
+    client.set_fallback_sync_idle(Duration::from_millis(10));
+    // A second fallback request means the first one was processed.
+    wait_for_fallback_syncs(&mock, 2).await;
+
+    let resp = router.oneshot(client_sync("c0")).await.unwrap();
+    assert_eq!(resp.status(), 200);
+    let body = body_json(resp).await;
+    assert_eq!(to_device_bodies(&body), ["replayed", "new"], "each event once");
+}
+
+/// To-device events the fallback sync took (and the homeserver therefore
+/// deleted) are queued for the client: added to its sync responses until it
+/// acknowledges one by syncing from that response's `next_batch`.
+#[tokio::test]
+async fn test_fallback_to_device_events_are_queued_for_client() {
+    let mock = MockServer::start().await;
+    mount_crypto_noise(&mock).await;
+    Mock::given(method("GET"))
+        .and(path("/_matrix/client/v3/sync"))
+        .respond_with(|req: &wiremock::Request| {
+            let is_fallback = req.url.query_pairs().any(|(k, _)| k == "filter");
+            let since = req.url.query_pairs().find(|(k, _)| k == "since").map(|(_, v)| v.into_owned());
+            // The fallback's first sync takes "taken"; the homeserver has
+            // nothing for anyone after that.
+            let events = if is_fallback && since.is_none() { vec![olm_to_device("taken")] } else { vec![] };
+            // `_`, not `+`: a raw `+` in a query string decodes as a space.
+            let next = format!("{}_n", since.unwrap_or_default());
+            ResponseTemplate::new(200)
+                .set_body_json(json!({"next_batch": next, "to_device": {"events": events}}))
+                .set_delay(Duration::from_millis(30))
+        })
+        .mount(&mock)
+        .await;
+    let (daemon, router, _dir) = make_daemon(&mock).await;
+    let router = do_login(router, &mock).await;
+
+    let client = daemon.pan_clients.get("@alice:localhost").unwrap().clone();
+    client.set_fallback_sync_idle(Duration::from_millis(10));
+    wait_for_fallback_syncs(&mock, 2).await;
+
+    // The client comes back from its old position: the homeserver has
+    // nothing, but the queued event is delivered.
+    let body = body_json(router.clone().oneshot(client_sync("c0")).await.unwrap()).await;
+    assert_eq!(to_device_bodies(&body), ["taken"]);
+    assert_eq!(body["next_batch"], "c0_n");
+
+    // A retry from the same position gets it again (not acknowledged).
+    let body = body_json(router.clone().oneshot(client_sync("c0")).await.unwrap()).await;
+    assert_eq!(to_device_bodies(&body), ["taken"]);
+
+    // Syncing from the response's next_batch acknowledges it.
+    let body = body_json(router.oneshot(client_sync("c0_n")).await.unwrap()).await;
+    assert!(to_device_bodies(&body).is_empty(), "acknowledged events are not delivered again");
+}
+
+/// An initial client sync (no `since`) also keeps the fallback sync off;
+/// on big accounts it can take longer than the idle time.
+#[tokio::test]
+async fn test_fallback_sync_pauses_for_initial_client_sync() {
+    let mock = MockServer::start().await;
+    mount_crypto_noise(&mock).await;
+    mount_sync_echo(&mock, Duration::from_millis(400)).await;
+    let (daemon, router, _dir) = make_daemon(&mock).await;
+    let router = do_login(router, &mock).await;
+
+    let initial = Request::builder()
+        .uri("/_matrix/client/v3/sync?timeout=0")
+        .header("Authorization", "Bearer syt_test_token")
+        .body(Body::empty())
+        .unwrap();
+    let in_flight = tokio::spawn(router.oneshot(initial));
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let client = daemon.pan_clients.get("@alice:localhost").unwrap().clone();
+    client.set_fallback_sync_idle(Duration::from_millis(50));
+
+    let resp = in_flight.await.unwrap().unwrap();
+    assert_eq!(resp.status(), 200);
+    assert!(
+        fallback_syncs(&mock).await.is_empty(),
+        "no fallback sync while an initial client sync is in flight"
+    );
+}
+
+/// A client sync with a token pantalaimon hasn't bound yet (the first sync
+/// after a token refresh) also keeps the fallback sync off for its whole
+/// long-poll: the client is resolved before the request is forwarded.
+#[tokio::test]
+async fn test_fallback_sync_pauses_for_client_sync_with_new_token() {
+    let mock = MockServer::start().await;
+    mount_crypto_noise(&mock).await;
+    mount_sync_echo(&mock, Duration::from_millis(400)).await;
+    mount_whoami_for(&mock, "syt_refreshed", whoami_device("DEVICE1")).await;
+    mount_whoami_for(&mock, "syt_test_token", whoami_device("DEVICE1")).await;
+    let (daemon, router, _dir) = make_daemon(&mock).await;
+    let router = do_login(router, &mock).await;
+
+    let req = Request::builder()
+        .uri("/_matrix/client/v3/sync?since=c1&timeout=0")
+        .header("Authorization", "Bearer syt_refreshed")
+        .body(Body::empty())
+        .unwrap();
+    let in_flight = tokio::spawn(router.oneshot(req));
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let client = daemon.pan_clients.get("@alice:localhost").unwrap().clone();
+    client.set_fallback_sync_idle(Duration::from_millis(50));
+
+    let resp = in_flight.await.unwrap().unwrap();
+    assert_eq!(resp.status(), 200);
+    assert!(
+        fallback_syncs(&mock).await.is_empty(),
+        "no fallback sync while a client sync with a new token is in flight"
+    );
+}
+
+/// The client's last response may never reach it (an app suspended
+/// mid-poll). The fallback then continues from the client's `since`, not
+/// that response's `next_batch`, refetches the batch the client never got
+/// and queues it, so the client still gets those events when it resumes,
+/// although the homeserver has deleted them meanwhile.
+#[tokio::test]
+async fn test_lost_client_response_events_reach_client_via_fallback_queue() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let mock = MockServer::start().await;
+    mount_crypto_noise(&mock).await;
+    let client_calls = Arc::new(AtomicUsize::new(0));
+    let calls = client_calls.clone();
+    Mock::given(method("GET"))
+        .and(path("/_matrix/client/v3/sync"))
+        .respond_with(move |req: &wiremock::Request| {
+            let is_fallback = req.url.query_pairs().any(|(k, _)| k == "filter");
+            let since = req.url.query_pairs().find(|(k, _)| k == "since").map(|(_, v)| v.into_owned());
+            let (events, next) = if is_fallback {
+                // Nobody sent since=c5, so the c5 batch is still there for
+                // a sync from c4; after that the fallback has moved past it.
+                match since.as_deref() {
+                    Some("c4") => (vec![olm_to_device("lost")], "f1".to_owned()),
+                    other => (vec![], format!("{}_n", other.unwrap_or("f"))),
+                }
+            } else if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                // First client sync c4 -> c5 carries the event; the client
+                // never reads this response.
+                (vec![olm_to_device("lost")], "c5".to_owned())
+            } else {
+                // By now the fallback synced past the batch: deleted.
+                (vec![], "c6".to_owned())
+            };
+            ResponseTemplate::new(200)
+                .set_body_json(json!({"next_batch": next, "to_device": {"events": events}}))
+                .set_delay(Duration::from_millis(20))
+        })
+        .mount(&mock)
+        .await;
+    let (daemon, router, _dir) = make_daemon(&mock).await;
+    let router = do_login(router, &mock).await;
+
+    // c4 -> c5 with the event; pretend the client never got the body.
+    let _lost = router.clone().oneshot(client_sync("c4")).await.unwrap();
+
+    let client = daemon.pan_clients.get("@alice:localhost").unwrap().clone();
+    client.set_fallback_sync_idle(Duration::from_millis(10));
+    let syncs = wait_for_fallback_syncs(&mock, 2).await;
+    assert_eq!(syncs[0].as_deref(), Some("c4"), "fallback starts from the client's since");
+
+    // The client resumes from c4: the homeserver has nothing any more, the
+    // queue has the event.
+    let body = body_json(router.oneshot(client_sync("c4")).await.unwrap()).await;
+    assert_eq!(to_device_bodies(&body), ["lost"]);
+}
+
+/// A one-shot client sync (A -> B, read, no follow-up) leaves its window on
+/// the homeserver; the fallback, resuming from A, re-fetches and queues it.
+/// When the client later syncs from B, it has proven it got those events,
+/// so the queued copies are dropped instead of delivered a second time.
+#[tokio::test]
+async fn test_queued_copies_of_events_client_received_are_not_redelivered() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let mock = MockServer::start().await;
+    mount_crypto_noise(&mock).await;
+    let client_calls = Arc::new(AtomicUsize::new(0));
+    let calls = client_calls.clone();
+    Mock::given(method("GET"))
+        .and(path("/_matrix/client/v3/sync"))
+        .respond_with(move |req: &wiremock::Request| {
+            let is_fallback = req.url.query_pairs().any(|(k, _)| k == "filter");
+            let since = req.url.query_pairs().find(|(k, _)| k == "since").map(|(_, v)| v.into_owned());
+            let (events, next) = if is_fallback {
+                match since.as_deref() {
+                    Some("A") => (vec![olm_to_device("seen")], "f1".to_owned()),
+                    other => (vec![], format!("{}_n", other.unwrap_or("f"))),
+                }
+            } else if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                (vec![olm_to_device("seen")], "B".to_owned())
+            } else {
+                (vec![], "C".to_owned())
+            };
+            ResponseTemplate::new(200)
+                .set_body_json(json!({"next_batch": next, "to_device": {"events": events}}))
+                .set_delay(Duration::from_millis(20))
+        })
+        .mount(&mock)
+        .await;
+    let (daemon, router, _dir) = make_daemon(&mock).await;
+    let router = do_login(router, &mock).await;
+
+    // A -> B with the event; the client reads it, then goes quiet.
+    let body = body_json(router.clone().oneshot(client_sync("A")).await.unwrap()).await;
+    assert_eq!(to_device_bodies(&body), ["seen"]);
+
+    let client = daemon.pan_clients.get("@alice:localhost").unwrap().clone();
+    client.set_fallback_sync_idle(Duration::from_millis(10));
+    let syncs = wait_for_fallback_syncs(&mock, 2).await;
+    assert_eq!(syncs[0].as_deref(), Some("A"));
+
+    // Waking up from B: the event must not come again.
+    let body = body_json(router.oneshot(client_sync("B")).await.unwrap()).await;
+    assert!(to_device_bodies(&body).is_empty(), "already received: {:?}", to_device_bodies(&body));
+}
+
+/// purge_session stops the sync work of a client still serving that device
+/// (a login as a new device purges the old one before replacing its
+/// client), so the old client can't write sync state back after the purge.
+#[tokio::test]
+async fn test_purge_session_stops_served_client_of_that_device() {
+    let mock = MockServer::start().await;
+    mount_crypto_noise(&mock).await;
+    let (daemon, router, _dir) = make_daemon(&mock).await;
+    let _router = do_login(router, &mock).await;
+
+    let client = daemon.pan_clients.get("@alice:localhost").unwrap().clone();
+    daemon.purge_session("@alice:localhost", "OTHERDEVICE", false).await;
+    assert!(!client.is_sync_stopped(), "another device's purge leaves it alone");
+    daemon.purge_session("@alice:localhost", "DEVICE1", false).await;
+    assert!(client.is_sync_stopped());
+}
+
+/// An initial sync with a token pantalaimon hasn't bound yet (a resumed
+/// session) creates the client in the background; that client's fallback
+/// stays off until the initial sync ends, then starts.
+#[tokio::test]
+async fn test_fallback_sync_pauses_for_initial_sync_that_creates_client() {
+    let mock = MockServer::start().await;
+    mount_crypto_noise(&mock).await;
+    mount_sync_echo(&mock, Duration::from_millis(500)).await;
+    mount_whoami_for(&mock, "syt_resumed", whoami_device("DEVICE1")).await;
+    let (daemon, router, _dir) = make_daemon(&mock).await;
+
+    let initial = Request::builder()
+        .uri("/_matrix/client/v3/sync?timeout=0")
+        .header("Authorization", "Bearer syt_resumed")
+        .body(Body::empty())
+        .unwrap();
+    let in_flight = tokio::spawn(router.oneshot(initial));
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let client = loop {
+        if let Some(c) = daemon.pan_clients.get("@alice:localhost") {
+            break c.clone();
+        }
+        assert!(tokio::time::Instant::now() < deadline, "client not auto-created");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+    client.set_fallback_sync_idle(Duration::from_millis(20));
+
+    let resp = in_flight.await.unwrap().unwrap();
+    assert_eq!(resp.status(), 200);
+    assert!(
+        fallback_syncs(&mock).await.is_empty(),
+        "no fallback sync while the initial sync that created the client is in flight"
+    );
+    wait_for_fallback_syncs(&mock, 1).await;
+}
+
+/// Resolving a token pantalaimon hasn't bound yet (a whoami round trip)
+/// runs alongside the forward: a slow whoami doesn't delay the sync
+/// request reaching the homeserver.
+#[tokio::test]
+async fn test_incremental_sync_with_new_token_is_forwarded_before_whoami_returns() {
+    let mock = MockServer::start().await;
+    mount_crypto_noise(&mock).await;
+    mount_sync_echo(&mock, Duration::from_millis(10)).await;
+    mount_whoami_for(&mock, "syt_refreshed", whoami_device("DEVICE1").set_delay(Duration::from_secs(1))).await;
+    mount_whoami_for(&mock, "syt_test_token", whoami_device("DEVICE1")).await;
+    let (_daemon, router, _dir) = make_daemon(&mock).await;
+    let router = do_login(router, &mock).await;
+
+    let req = Request::builder()
+        .uri("/_matrix/client/v3/sync?since=c1&timeout=0")
+        .header("Authorization", "Bearer syt_refreshed")
+        .body(Body::empty())
+        .unwrap();
+    let in_flight = tokio::spawn(router.oneshot(req));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let forwarded = mock
+        .received_requests()
+        .await
+        .unwrap_or_default()
+        .iter()
+        .any(|r| r.url.path() == "/_matrix/client/v3/sync" && r.url.query_pairs().all(|(k, _)| k != "filter"));
+    assert!(forwarded, "the sync went upstream while whoami was still pending");
+    assert_eq!(in_flight.await.unwrap().unwrap().status(), 200);
+}
+
+/// An initial sync is passed through, but pantalaimon reads its to-device
+/// events: queued copies of events it carried are dropped, so the first
+/// incremental sync doesn't deliver them a second time.
+#[tokio::test]
+async fn test_initial_sync_acknowledges_queued_copies_of_its_events() {
+    let mock = MockServer::start().await;
+    mount_crypto_noise(&mock).await;
+    Mock::given(method("GET"))
+        .and(path("/_matrix/client/v3/sync"))
+        .respond_with(|req: &wiremock::Request| {
+            let is_fallback = req.url.query_pairs().any(|(k, _)| k == "filter");
+            let since = req.url.query_pairs().find(|(k, _)| k == "since").map(|(_, v)| v.into_owned());
+            let (events, next) = match (is_fallback, since.as_deref()) {
+                // The fallback takes E while the homeserver still holds it...
+                (true, None) => (vec![olm_to_device("both")], "f1".to_owned()),
+                // ...and the client's initial sync carries it too.
+                (false, None) => (vec![olm_to_device("both")], "I".to_owned()),
+                (_, Some(s)) => (vec![], format!("{s}_n")),
+            };
+            ResponseTemplate::new(200)
+                .set_body_json(json!({"next_batch": next, "to_device": {"events": events}}))
+                .set_delay(Duration::from_millis(20))
+        })
+        .mount(&mock)
+        .await;
+    let (daemon, router, _dir) = make_daemon(&mock).await;
+    let router = do_login(router, &mock).await;
+
+    let client = daemon.pan_clients.get("@alice:localhost").unwrap().clone();
+    client.set_fallback_sync_idle(Duration::from_millis(10));
+    // A second fallback request means the first batch was processed (queued).
+    wait_for_fallback_syncs(&mock, 2).await;
+
+    let initial = Request::builder()
+        .uri("/_matrix/client/v3/sync?timeout=0")
+        .header("Authorization", "Bearer syt_test_token")
+        .body(Body::empty())
+        .unwrap();
+    let body = body_json(router.clone().oneshot(initial).await.unwrap()).await;
+    assert_eq!(to_device_bodies(&body), ["both"]);
+    // note_initial_sync runs right after the response.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    let body = body_json(router.oneshot(client_sync("I")).await.unwrap()).await;
+    assert!(to_device_bodies(&body).is_empty(), "not delivered twice: {:?}", to_device_bodies(&body));
+}
+
+/// A failed upstream sync doesn't cut off the resolve of a token that is
+/// not bound yet: it runs to the end, so a resumed session still gets its
+/// client registered and its session saved.
+#[tokio::test]
+async fn test_failed_sync_does_not_cancel_resolve_of_new_token() {
+    let mock = MockServer::start().await;
+    mount_crypto_noise(&mock).await;
+    Mock::given(method("GET"))
+        .and(path("/_matrix/client/v3/sync"))
+        .respond_with(ResponseTemplate::new(500).set_body_json(json!({"errcode": "M_UNKNOWN"})))
+        .mount(&mock)
+        .await;
+    mount_whoami_for(&mock, "syt_resumed", whoami_device("DEVICE1").set_delay(Duration::from_millis(300))).await;
+    let (daemon, router, _dir) = make_daemon(&mock).await;
+
+    let req = Request::builder()
+        .uri("/_matrix/client/v3/sync?since=c1&timeout=0")
+        .header("Authorization", "Bearer syt_resumed")
+        .body(Body::empty())
+        .unwrap();
+    let resp = router.oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), 500, "the upstream error comes back before whoami does");
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let saved = daemon.store.load_session_tokens("test").await.unwrap();
+        if daemon.pan_clients.contains_key("@alice:localhost") && saved.len() == 1 {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "resolve was cut off: client or session missing");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// Fallback syncs don't mark the user online: they send
+/// `set_presence=offline` (`/sync` defaults to `online`).
+#[tokio::test]
+async fn test_fallback_sync_sets_presence_offline() {
+    let mock = MockServer::start().await;
+    mount_crypto_noise(&mock).await;
+    mount_sync_echo(&mock, Duration::from_millis(20)).await;
+    let (daemon, router, _dir) = make_daemon(&mock).await;
+    let _router = do_login(router, &mock).await;
+    daemon.pan_clients.get("@alice:localhost").unwrap().set_fallback_sync_idle(Duration::from_millis(10));
+    wait_for_fallback_syncs(&mock, 1).await;
+
+    let requests = mock.received_requests().await.unwrap_or_default();
+    let fallback: Vec<_> = requests
+        .iter()
+        .filter(|r| r.url.path() == "/_matrix/client/v3/sync" && r.url.query_pairs().any(|(k, _)| k == "filter"))
+        .collect();
+    assert!(!fallback.is_empty());
+    for r in fallback {
+        assert!(
+            r.url.query_pairs().any(|(k, v)| k == "set_presence" && v == "offline"),
+            "fallback sync without set_presence=offline: {}",
+            r.url
+        );
+    }
+}
+
+/// A stalled post-sync request (keys upload/query hanging upstream) doesn't
+/// stop the fallback loop: it keeps syncing.
+#[tokio::test]
+async fn test_fallback_keeps_syncing_while_post_sync_tasks_stall() {
+    let mock = MockServer::start().await;
+    for p in ["/_matrix/client/v3/keys/upload", "/_matrix/client/v3/keys/query"] {
+        Mock::given(method("POST"))
+            .and(path(p))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({})).set_delay(Duration::from_secs(60)))
+            .mount(&mock)
+            .await;
+    }
+    mount_sync_echo(&mock, Duration::from_millis(20)).await;
+    let (daemon, router, _dir) = make_daemon(&mock).await;
+    let _router = do_login(router, &mock).await;
+    daemon.pan_clients.get("@alice:localhost").unwrap().set_fallback_sync_idle(Duration::from_millis(10));
+
+    wait_for_fallback_syncs(&mock, 4).await;
+    let stalled = mock
+        .received_requests()
+        .await
+        .unwrap_or_default()
+        .iter()
+        .any(|r| r.url.path().starts_with("/_matrix/client/v3/keys/"));
+    assert!(stalled, "the test needs a post-sync request in flight");
+}
