@@ -1111,6 +1111,28 @@ impl PanClient {
         // event once and in order.
         let to_device_guard = self.to_device_lock.lock().await;
         let new_events = self.new_to_device_events(body);
+        if !new_events.is_empty() || body.pointer("/to_device/events").is_some_and(|v| v.as_array().is_some_and(|a| !a.is_empty())) {
+            // Types and senders only; contents can carry key material.
+            let summary: Vec<String> = new_events
+                .iter()
+                .map(|(_, e)| {
+                    format!(
+                        "{} from {}",
+                        e.get("type").and_then(Value::as_str).unwrap_or("?"),
+                        e.get("sender").and_then(Value::as_str).unwrap_or("?"),
+                    )
+                })
+                .collect();
+            let total = body.pointer("/to_device/events").and_then(Value::as_array).map_or(0, Vec::len);
+            debug!(
+                user_id = %self.user_id,
+                fallback = queue_for_client,
+                total,
+                new = new_events.len(),
+                events = ?summary,
+                "to-device events in sync"
+            );
+        }
         let mut to_device_keys: Vec<String> = new_events.iter().filter_map(|(k, _)| k.clone()).collect();
 
         // Step 1 — collect crypto inputs from the sync response
@@ -2584,12 +2606,28 @@ impl PanClient {
             let req = match self.olm.get_verification_request(&uid, &flow_id) {
                 Some(r) => r,
                 None => {
+                    warn!(%user_id_str, %flow_id, "outgoing verification request no longer known to the OlmMachine; dropping it");
                     to_remove.push(flow_id);
                     continue;
                 }
             };
 
+            let state = req.state();
+            debug!(%user_id_str, %flow_id, state = request_state_name(&state), "pending verification request");
+
             if req.is_done() || req.is_cancelled() {
+                if let Some(info) = req.cancel_info() {
+                    warn!(
+                        %user_id_str,
+                        %flow_id,
+                        code = %info.cancel_code(),
+                        reason = info.reason(),
+                        by_us = info.cancelled_by_us(),
+                        "outgoing verification request cancelled"
+                    );
+                } else {
+                    info!(%user_id_str, %flow_id, "outgoing verification request done");
+                }
                 to_remove.push(flow_id);
                 continue;
             }
@@ -2623,7 +2661,7 @@ impl PanClient {
             // above misses it entirely. Without this branch the pending
             // request lingers forever and the initiator never sees the Sas
             // the other side already started.
-            if let VerificationRequestState::Transitioned { verification, .. } = req.state() {
+            if let VerificationRequestState::Transitioned { verification, .. } = state {
                 if let Some(sas) = verification.sas_v1() {
                     let device_id = sas.other_device_id().to_string();
                     info!(%user_id_str, %device_id, %flow_id, "SAS already started by remote; adopting it");
@@ -2635,6 +2673,8 @@ impl PanClient {
                     }
                     self.active_sas.insert(format!("{user_id_str}:{device_id}"), *sas);
                     to_remove.push(flow_id);
+                } else {
+                    warn!(%user_id_str, %flow_id, "remote started a non-SAS verification; only SAS is supported");
                 }
             }
         }
@@ -2654,6 +2694,15 @@ impl PanClient {
             let sas = entry.value().clone();
 
             if sas.is_cancelled() || sas.is_done() {
+                if let Some(cancel) = sas.cancel_info() {
+                    warn!(
+                        flow_id = %sas.flow_id().as_str(),
+                        code = %cancel.cancel_code(),
+                        reason = cancel.reason(),
+                        by_us = cancel.cancelled_by_us(),
+                        "SAS cancelled"
+                    );
+                }
                 info!(
                     user_id = %sas.other_user_id(),
                     device_id = %sas.other_device_id(),
@@ -2881,6 +2930,18 @@ impl PanClient {
     /// via `list_user_devices` or derive from the pan_users set.
     pub fn list_all_devices(&self) -> Vec<HashMap<String, String>> {
         Vec::new()
+    }
+}
+
+/// Short name of a verification request state, for logs.
+fn request_state_name(state: &VerificationRequestState) -> &'static str {
+    match state {
+        VerificationRequestState::Created { .. } => "created",
+        VerificationRequestState::Requested { .. } => "requested",
+        VerificationRequestState::Ready { .. } => "ready",
+        VerificationRequestState::Transitioned { .. } => "transitioned",
+        VerificationRequestState::Done => "done",
+        VerificationRequestState::Cancelled(_) => "cancelled",
     }
 }
 
